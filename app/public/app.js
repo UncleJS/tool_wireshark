@@ -221,11 +221,90 @@ drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); if (e.
 
 // ---------------------------------------------------------------- report view
 let currentReport = null;
+/** Open tab of the shown report (section id); kept when the theme re-renders the report. */
+let currentTab = null;
+/** Sections without a meaningful item count. */
+const NO_COUNT = new Set(["host-map", "how-this-report-was-made"]);
+
+/** Split the rendered report into the header + Summary (always shown) and one tab per other section. */
+function buildTabs(el) {
+  const sections = [];
+  let cur = null;
+  for (const node of [...el.childNodes]) {
+    if (node.nodeName === "H2") {
+      cur = { id: node.id, title: node.textContent, nodes: [node] };
+      sections.push(cur);
+    } else if (node.nodeName === "HR") cur = null; // the license footer stays below the tabs
+    else if (cur) cur.nodes.push(node);
+  }
+  for (const sec of sections) {
+    // Back-to-TOC links are not needed with tabs; the TOC itself is replaced by the tab bar.
+    const isBack = (n) => n.nodeName === "P" && n.querySelector('a[href="#table-of-contents"]') && n.textContent.trim().startsWith("↑");
+    sec.nodes = sec.nodes.filter((n) => (isBack(n) ? (n.remove(), false) : true));
+    if (sec.id === "table-of-contents") sec.nodes.forEach((n) => n.remove());
+  }
+  const tabbed = sections.filter((x) => x.id !== "table-of-contents" && x.id !== "summary");
+  if (!tabbed.length) return null;
+  const bar = document.createElement("div");
+  bar.className = "tabs";
+  bar.setAttribute("role", "tablist");
+  const panels = new Map();
+  for (const sec of tabbed) {
+    const panel = document.createElement("div");
+    panel.className = "tab-panel";
+    panel.id = `panel-${sec.id}`;
+    panel.setAttribute("role", "tabpanel");
+    sec.nodes[0].before(panel);
+    for (const n of sec.nodes) panel.append(n);
+    const rows = panel.querySelectorAll("table tbody tr").length;
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "tab";
+    btn.id = `tab-${sec.id}`;
+    btn.dataset.section = sec.id;
+    btn.setAttribute("role", "tab");
+    btn.setAttribute("aria-controls", panel.id);
+    btn.textContent = NO_COUNT.has(sec.id) ? sec.title : `${sec.title} (${rows})`;
+    panel.setAttribute("aria-labelledby", btn.id);
+    bar.append(btn);
+    panels.set(sec.id, panel);
+  }
+  panels.values().next().value.before(bar);
+  const rendered = new Set();
+  const show = async (id) => {
+    if (!panels.has(id)) id = tabbed[0].id;
+    currentTab = id;
+    for (const b of bar.children) {
+      const on = b.dataset.section === id;
+      b.setAttribute("aria-selected", String(on));
+      b.tabIndex = on ? 0 : -1;
+    }
+    for (const [pid, p] of panels) p.hidden = pid !== id;
+    // Mermaid needs a visible element to measure, so diagrams render when their tab first opens.
+    if (!rendered.has(id)) {
+      rendered.add(id);
+      const nodes = panels.get(id).querySelectorAll(".mermaid");
+      if (nodes.length) try { await mermaid.run({ nodes }); } catch (err) { console.error(err); }
+    }
+  };
+  bar.addEventListener("click", (e) => { const b = e.target.closest(".tab"); if (b) show(b.dataset.section); });
+  bar.addEventListener("keydown", (e) => {
+    const keys = { ArrowRight: 1, ArrowLeft: -1 };
+    if (!(e.key in keys)) return;
+    const tabs = [...bar.children];
+    const i = (tabs.findIndex((b) => b.dataset.section === currentTab) + keys[e.key] + tabs.length) % tabs.length;
+    show(tabs[i].dataset.section).then(() => tabs[i].focus());
+    e.preventDefault();
+  });
+  return { show, panelOf: (node) => [...panels].find(([, p]) => p.contains(node))?.[0] };
+}
+
 async function showReport(id, fetchIt = true) {
   if (fetchIt) {
     const res = await api(`/api/captures/${id}/report`);
     if (!res.ok) { location.hash = ""; return; }
     currentReport = { id, ...(await res.json()) };
+    currentTab = null; // a newly opened report starts on the first tab
   }
   $("#login-view").hidden = true;
   $("#logout").hidden = false;
@@ -234,12 +313,20 @@ async function showReport(id, fetchIt = true) {
   $("#download").href = `/api/captures/${currentReport.id}/report.md`;
   const el = $("#report");
   el.innerHTML = marked.parse(currentReport.markdown);
-  // In-report anchors must not change the route.
-  el.querySelectorAll('a[href^="#"]').forEach((a) => a.addEventListener("click", (e) => {
+  const tabs = buildTabs(el);
+  // In-report anchors must not change the route; a link into another tab opens that tab first.
+  el.querySelectorAll('a[href^="#"]').forEach((a) => a.addEventListener("click", async (e) => {
     e.preventDefault();
-    document.getElementById(a.getAttribute("href").slice(1))?.scrollIntoView({ behavior: "smooth" });
+    const target = document.getElementById(a.getAttribute("href").slice(1));
+    if (!target) return;
+    const sec = tabs?.panelOf(target);
+    if (sec) await tabs.show(sec);
+    target.scrollIntoView({ behavior: "smooth" });
   }));
-  try { await mermaid.run({ nodes: el.querySelectorAll(".mermaid") }); } catch (err) { console.error(err); }
+  // Summary (outside the tabs) may hold diagrams too.
+  const loose = [...el.querySelectorAll(".mermaid")].filter((n) => !n.closest(".tab-panel"));
+  if (loose.length) try { await mermaid.run({ nodes: loose }); } catch (err) { console.error(err); }
+  if (tabs) await tabs.show(currentTab);
 }
 
 function route() {
