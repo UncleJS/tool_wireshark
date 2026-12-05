@@ -5,6 +5,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express, { type NextFunction, type Request, type Response } from "express";
@@ -394,6 +395,86 @@ app.post(
     void pump();
     log(`capture ${id}: re-run requested`);
     res.status(202).json({ id });
+  }),
+);
+
+// ---------------------------------------------------------------- marks (whitelist, blacklist, to-do)
+// Whitelist and blacklist mark a host (IP) across all captures, as a label only: they do not change the analysis.
+// A to-do marks one line of one report. Marks are only ever removed by an explicit DELETE /api/marks/:id.
+
+const MARK_KINDS = new Set(["whitelist", "blacklist", "todo"]);
+const lineKey = (section: string, text: string) => crypto.createHash("sha256").update(`${section}\n${text}`).digest("hex");
+
+app.get(
+  "/api/marks",
+  wrap(async (_req, res) => {
+    const [rows] = await pool.query(
+      `SELECT m.id, m.kind, m.host, m.capture_id, m.capture_name, m.section, m.line_text, m.note, m.done_UTC, m.created_UTC,
+              (c.id IS NOT NULL AND r.capture_id IS NOT NULL) AS report_exists
+       FROM marks m LEFT JOIN captures c ON c.id=m.capture_id LEFT JOIN reports r ON r.capture_id=m.capture_id ORDER BY m.id DESC`,
+    );
+    res.json((rows as any[]).map((r) => ({ ...r, report_exists: Boolean(r.report_exists), done_UTC: iso(r.done_UTC), created_UTC: iso(r.created_UTC) })));
+  }),
+);
+
+app.post(
+  "/api/marks",
+  express.json({ limit: "32kb" }),
+  wrap(async (req, res) => {
+    const b = req.body ?? {};
+    const kind = String(b.kind ?? "");
+    const captureId = Number(b.capture_id);
+    const section = String(b.section ?? "").slice(0, 80);
+    const text = String(b.line_text ?? "").slice(0, 8000);
+    const note = b.note ? String(b.note).slice(0, 500) : null;
+    if (!MARK_KINDS.has(kind) || !Number.isInteger(captureId) || !section || !text) return res.status(400).json({ error: "Bad mark." });
+    const host = kind === "todo" ? null : String(b.host ?? "");
+    if (host !== null && !net.isIP(host)) return res.status(400).json({ error: "Whitelist and blacklist need an IP address." });
+    const [caps] = await pool.query("SELECT original_name FROM captures WHERE id=?", [captureId]);
+    const cap = (caps as any[])[0];
+    if (!cap) return res.status(404).json({ error: "No such capture." });
+    const key = lineKey(section, text);
+    if (host !== null) {
+      // One list per host: marking it on the other list moves it there.
+      const [have] = await pool.query("SELECT id, kind FROM marks WHERE host=? AND kind IN ('whitelist','blacklist')", [host]);
+      const h = (have as any[])[0];
+      if (h) {
+        if (h.kind !== kind) await pool.query("UPDATE marks SET kind=? WHERE id=?", [kind, h.id]);
+        return res.json({ id: h.id });
+      }
+    } else {
+      const [have] = await pool.query("SELECT id FROM marks WHERE kind='todo' AND capture_id=? AND line_key=?", [captureId, key]);
+      const h = (have as any[])[0];
+      if (h) return res.json({ id: h.id });
+    }
+    const [ins] = await pool.query(
+      "INSERT INTO marks (kind, host, capture_id, capture_name, section, line_text, line_key, note, created_UTC) VALUES (?,?,?,?,?,?,?,?,UTC_TIMESTAMP())",
+      [kind, host, captureId, cap.original_name, section, text, key, note],
+    );
+    res.status(201).json({ id: (ins as any).insertId });
+  }),
+);
+
+app.patch(
+  "/api/marks/:id",
+  express.json({ limit: "4kb" }),
+  wrap(async (req, res) => {
+    const id = Number(req.params.id);
+    const b = req.body ?? {};
+    if (!Number.isInteger(id)) return res.status(400).json({ error: "Bad id." });
+    if ("note" in b) await pool.query("UPDATE marks SET note=? WHERE id=?", [b.note ? String(b.note).slice(0, 500) : null, id]);
+    if ("done" in b) await pool.query(`UPDATE marks SET done_UTC=${b.done ? "UTC_TIMESTAMP()" : "NULL"} WHERE id=? AND kind='todo'`, [id]);
+    res.json({ ok: true });
+  }),
+);
+
+app.delete(
+  "/api/marks/:id",
+  wrap(async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: "Bad id." });
+    await pool.query("DELETE FROM marks WHERE id=?", [id]);
+    res.json({ ok: true });
   }),
 );
 

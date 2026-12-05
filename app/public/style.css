@@ -60,3 +60,29 @@ button.btn.del { min-width: 5.5rem; }
 
 /* Reports use the full window width. */
 body.report-open main { max-width: none; }
+
+/* Marks: whitelist / blacklist / to-do controls on report rows, and the Lists page. */
+.markdown td.mark-cell, .markdown th.mark-cell { min-width: 15rem; }
+.mark-btns { display: flex; gap: .3rem; flex-wrap: wrap; }
+.mk { font: inherit; font-size: .8rem; padding: .2rem .5rem; border: 1px solid var(--border); border-radius: 5px; background: var(--panel-2); color: var(--text); cursor: pointer; white-space: nowrap; }
+.mk:hover:not(:disabled) { border-color: var(--accent); }
+.mk:disabled { opacity: .4; cursor: not-allowed; }
+.mk.on[data-kind="whitelist"] { background: #1f7a3d; border-color: #1f7a3d; color: #fff; }
+.mk.on[data-kind="blacklist"] { background: #b42318; border-color: #b42318; color: #fff; }
+.mk.on[data-kind="todo"] { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.mk.armed, .mk.armed.on { background: #b42318; border-color: #b42318; color: #fff; }
+.mark-tags { display: flex; gap: .3rem; flex-wrap: wrap; margin-top: .3rem; }
+.mark-tags:empty { display: none; }
+.mtag { font-size: .75rem; padding: .05rem .45rem; border-radius: 999px; border: 1px solid var(--border); }
+.mtag.whitelist { color: #3fb950; border-color: #3fb950; }
+.mtag.blacklist { color: #f85149; border-color: #f85149; }
+.mtag.todo { color: var(--accent); border-color: var(--accent); }
+[data-theme="light"] .mtag.whitelist { color: #1a7f37; border-color: #1a7f37; }
+[data-theme="light"] .mtag.blacklist { color: #cf222e; border-color: #cf222e; }
+.mark-pick { display: flex; gap: .3rem; flex-wrap: wrap; align-items: center; margin-top: .3rem; }
+.mark-pick[hidden] { display: none; }
+.mark-pick .btn { font-size: .8rem; padding: .15rem .5rem; }
+.markdown tr.flash td { outline: 2px solid var(--accent); background: var(--panel-2); }
+#lists-table td.line { max-width: 40rem; }
+#lists-table input.note { width: 100%; min-width: 12rem; padding: .3rem .45rem; border: 1px solid var(--border); border-radius: 5px; background: var(--panel-2); color: var(--text); font: inherit; }
+#lists-table .done { white-space: nowrap; }

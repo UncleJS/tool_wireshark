@@ -69,7 +69,7 @@ function showLogin() {
   clearTimeout(pollTimer);
   $("#list-view").hidden = true;
   $("#report-view").hidden = true;
-  $("#logout").hidden = true;
+  $("#logout").hidden = true; $("#lists-link").hidden = true;
   $("#login-view").hidden = false;
   $("#password").focus();
 }
@@ -96,7 +96,7 @@ async function loadList() {
   const res = await api("/api/captures");
   const rows = await res.json();
   $("#login-view").hidden = true;
-  $("#logout").hidden = false;
+  $("#logout").hidden = false; $("#lists-link").hidden = false;
   if (location.hash === "") $("#list-view").hidden = false;
   const tb = $("#captures tbody");
   tb.innerHTML = rows.length ? "" : `<tr><td colspan="7">No captures yet. Upload one above.</td></tr>`;
@@ -317,15 +317,152 @@ function buildTabs(el) {
   return { show, panelOf: (node) => [...panels].find(([, p]) => p.contains(node))?.[0] };
 }
 
-async function showReport(id, fetchIt = true) {
+// ---------------------------------------------------------------- marks (whitelist, blacklist, to-do)
+// Whitelist / blacklist label a host (IP) in every report; a to-do marks one line of one report.
+let marks = [];
+async function loadMarks() { marks = await (await api("/api/marks")).json(); }
+
+/** Report sections whose rows get the mark controls. */
+const MARKABLE = new Set(["threats-and-red-flags", "things-worth-a-look", "whos-who"]);
+const SECTION_NAME = { "threats-and-red-flags": "Threats and red flags", "things-worth-a-look": "Things worth a look", "whos-who": "Who's who" };
+const IPV4 = /\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b/g;
+const IPV6 = /(?<![\w:])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?![\w:])/gi;
+/** IP addresses in a piece of text: IPv4, and IPv6 that is not a time (09:18:42) or a MAC address. */
+function ipsIn(text) {
+  const v6 = (text.match(IPV6) || []).filter((x) => (x.includes("::") || /[a-f]/i.test(x)) && !/^([0-9a-f]{2}:){5}[0-9a-f]{2}$/i.test(x));
+  return [...(text.match(IPV4) || []), ...v6];
+}
+/** The row's text as stored with a to-do: its cells, without the marks cell. */
+const rowText = (tr) => [...tr.cells].filter((c) => !c.classList.contains("mark-cell")).map((c) => c.innerText.replace(/\s+/g, " ").trim()).join(" | ");
+/** Hosts a row is about: the Host cell in Who's who; in findings the What cell first, then Details. */
+function rowHosts(tr, section) {
+  const cells = [...tr.cells];
+  const found = section === "whos-who" ? ipsIn(cells[0]?.innerText ?? "") : [...ipsIn(cells[1]?.innerText ?? ""), ...ipsIn(cells[2]?.innerText ?? "")];
+  return [...new Set(found)];
+}
+const hostMark = (ip) => marks.find((m) => m.host === ip && (m.kind === "whitelist" || m.kind === "blacklist"));
+const todoMark = (section, text) => marks.find((m) => m.kind === "todo" && m.capture_id === currentReport.id && m.section === section && m.line_text === text);
+
+/** Add a Marks column to every markable table; refreshMarks() then shows the current state. */
+function decorateMarks(el) {
+  for (const panel of el.querySelectorAll(".tab-panel")) {
+    const section = panel.id.replace(/^panel-/, "");
+    if (!MARKABLE.has(section)) continue;
+    for (const table of panel.querySelectorAll("table")) {
+      const head = table.tHead?.rows[0];
+      if (head) { const th = document.createElement("th"); th.textContent = "Mark"; th.className = "mark-cell"; head.append(th); }
+      for (const tr of table.tBodies[0]?.rows ?? []) {
+        tr.dataset.section = section;
+        tr.dataset.text = rowText(tr);
+        tr.dataset.hosts = rowHosts(tr, section).join(" ");
+        const td = document.createElement("td");
+        td.className = "mark-cell";
+        td.innerHTML = `<div class="mark-btns"><button type="button" class="mk" data-kind="whitelist" title="Whitelist the host on this line (all captures)">✓ White</button><button type="button" class="mk" data-kind="blacklist" title="Blacklist the host on this line (all captures)">⛔ Black</button><button type="button" class="mk" data-kind="todo" title="Add this line to the to-do list">☐ To-do</button></div><div class="mark-tags"></div><div class="mark-pick" hidden></div>`;
+        tr.append(td);
+      }
+    }
+  }
+  el.addEventListener("click", onMarkClick);
+  refreshMarks(el);
+}
+
+/** Show each row's marks: pressed buttons and tags. */
+function refreshMarks(el = $("#report")) {
+  for (const tr of el.querySelectorAll("tr[data-section]")) {
+    const hosts = tr.dataset.hosts ? tr.dataset.hosts.split(" ") : [];
+    const hm = hosts.map(hostMark).filter(Boolean);
+    const todo = todoMark(tr.dataset.section, tr.dataset.text);
+    const has = { whitelist: hm.some((m) => m.kind === "whitelist"), blacklist: hm.some((m) => m.kind === "blacklist"), todo: !!todo };
+    for (const b of tr.querySelectorAll(".mk")) {
+      const k = b.dataset.kind;
+      b.classList.toggle("on", has[k]);
+      b.setAttribute("aria-pressed", String(has[k]));
+      b.disabled = k !== "todo" && !hosts.length;
+      if (b.disabled) b.title = "No IP address on this line";
+      if (!b.classList.contains("armed")) b.textContent = { whitelist: "✓ White", blacklist: "⛔ Black", todo: todo?.done_UTC ? "☑ To-do" : "☐ To-do" }[k];
+    }
+    tr.querySelector(".mark-tags").innerHTML = [
+      ...hm.map((m) => `<span class="mtag ${m.kind}">${m.kind === "whitelist" ? "Whitelisted" : "Blacklisted"}: ${escapeHtml(m.host)}</span>`),
+      ...(todo ? [`<span class="mtag todo">${todo.done_UTC ? "To-do done" : "To-do"}</span>`] : []),
+    ].join("");
+  }
+}
+
+async function addMark(tr, kind, host) {
+  const res = await api("/api/marks", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ kind, host, capture_id: currentReport.id, section: tr.dataset.section, line_text: tr.dataset.text }),
+  });
+  if (!res.ok) { let m = `Could not save the mark (HTTP ${res.status})`; try { m = (await res.json()).error || m; } catch {} ; alertLine(tr, m); }
+  await loadMarks();
+  refreshMarks();
+}
+async function removeMark(id) {
+  await api(`/api/marks/${id}`, { method: "DELETE" });
+  await loadMarks();
+  refreshMarks();
+}
+function alertLine(tr, msg) { tr.querySelector(".mark-tags").insertAdjacentHTML("beforeend", `<span class="error">${escapeHtml(msg)}</span>`); }
+
+/** Mark buttons: set a mark; on a set mark, the first click arms "Remove?" and the second within 5 s removes it. */
+async function onMarkClick(e) {
+  const pick = e.target.closest(".mark-pick button");
+  if (pick) {
+    const tr = pick.closest("tr");
+    tr.querySelector(".mark-pick").hidden = true;
+    return addMark(tr, pick.dataset.kind, pick.dataset.host);
+  }
+  const b = e.target.closest(".mk");
+  if (!b) return;
+  const tr = b.closest("tr");
+  const kind = b.dataset.kind;
+  const hosts = tr.dataset.hosts ? tr.dataset.hosts.split(" ") : [];
+  const existing = kind === "todo" ? [todoMark(tr.dataset.section, tr.dataset.text)].filter(Boolean) : hosts.map(hostMark).filter((m) => m && m.kind === kind);
+  if (existing.length) {
+    if (!b.classList.contains("armed")) {
+      b.classList.add("armed");
+      b.textContent = "Remove?";
+      setTimeout(() => { b.classList.remove("armed"); refreshMarks(); }, 5000);
+      return;
+    }
+    b.classList.remove("armed");
+    for (const m of existing) await removeMark(m.id);
+    return;
+  }
+  if (kind === "todo") return addMark(tr, kind);
+  if (hosts.length === 1) return addMark(tr, kind, hosts[0]);
+  // Several addresses on the line: ask which one.
+  const box = tr.querySelector(".mark-pick");
+  box.innerHTML = `<small>${kind === "whitelist" ? "Whitelist" : "Blacklist"} which address?</small>` +
+    hosts.map((h) => `<button type="button" class="btn" data-kind="${kind}" data-host="${escapeHtml(h)}">${escapeHtml(h)}</button>`).join("");
+  box.hidden = !box.hidden;
+}
+
+/** Open the tab holding a marked line, scroll to it and flash it. */
+async function focusMark(id, tabs) {
+  const m = marks.find((x) => x.id === id);
+  if (!m) return;
+  const tr = [...$("#report").querySelectorAll("tr[data-section]")].find((r) => r.dataset.section === m.section && (m.kind === "todo" ? r.dataset.text === m.line_text : r.dataset.hosts.split(" ").includes(m.host)))
+    ?? [...$("#report").querySelectorAll("tr[data-section]")].find((r) => m.host && r.dataset.hosts.split(" ").includes(m.host));
+  if (!tr) return;
+  await tabs?.show(tabs.panelOf(tr));
+  tr.scrollIntoView({ behavior: "smooth", block: "center" });
+  tr.classList.add("flash");
+  setTimeout(() => tr.classList.remove("flash"), 2500);
+}
+
+async function showReport(id, fetchIt = true, markId = null) {
   if (fetchIt) {
     const res = await api(`/api/captures/${id}/report`);
     if (!res.ok) { location.hash = ""; return; }
     currentReport = { id, ...(await res.json()) };
     currentTab = null; // a newly opened report starts on the first tab (Summary)
+    await loadMarks();
   }
+  $("#lists-view").hidden = true;
   $("#login-view").hidden = true;
-  $("#logout").hidden = false;
+  $("#logout").hidden = false; $("#lists-link").hidden = false;
   $("#list-view").hidden = true;
   $("#report-view").hidden = false;
   $("#download").href = `/api/captures/${currentReport.id}/report.md`;
@@ -333,6 +470,7 @@ async function showReport(id, fetchIt = true) {
   const el = $("#report");
   el.innerHTML = marked.parse(currentReport.markdown);
   const tabs = buildTabs(el);
+  decorateMarks(el);
   // In-report anchors must not change the route; a link into another tab opens that tab first.
   el.querySelectorAll('a[href^="#"]').forEach((a) => a.addEventListener("click", async (e) => {
     e.preventDefault();
@@ -346,13 +484,59 @@ async function showReport(id, fetchIt = true) {
   const loose = [...el.querySelectorAll(".mermaid")].filter((n) => !n.closest(".tab-panel"));
   if (loose.length) try { await mermaid.run({ nodes: loose }); } catch (err) { console.error(err); }
   if (tabs) await tabs.show(currentTab);
+  if (markId) await focusMark(markId, tabs);
 }
 
+// ---------------------------------------------------------------- lists page
+let listTab = "whitelist";
+async function showLists() {
+  await loadMarks();
+  $("#login-view").hidden = true;
+  $("#logout").hidden = false; $("#lists-link").hidden = false;
+  $("#list-view").hidden = true;
+  $("#report-view").hidden = true;
+  $("#lists-view").hidden = false;
+  const kinds = [["whitelist", "Whitelist"], ["blacklist", "Blacklist"], ["todo", "To-do"]];
+  $("#lists-tabs").innerHTML = kinds.map(([k, label]) => `<button type="button" class="tab" role="tab" data-kind="${k}" aria-selected="${k === listTab}">${label} (${marks.filter((m) => m.kind === k).length})</button>`).join("");
+  const rows = marks.filter((m) => m.kind === listTab);
+  const capture = (m) => `${escapeHtml(m.capture_name)}${m.report_exists ? "" : " <small>(capture deleted)</small>"}`;
+  const open = (m) => (m.report_exists ? `<a class="btn" href="#report/${m.capture_id}/mark/${m.id}">Open line</a> ` : "");
+  const note = (m) => `<input class="note" type="text" maxlength="500" data-id="${m.id}" value="${escapeHtml(m.note ?? "")}" placeholder="Add a note">`;
+  const remove = (m) => `<button type="button" class="btn rm" data-id="${m.id}">Remove</button>`;
+  const head = listTab === "todo"
+    ? "<tr><th>Done</th><th>Line</th><th>Section</th><th>Capture</th><th>Marked</th><th>Note</th><th></th></tr>"
+    : "<tr><th>Host</th><th>Line it was marked on</th><th>Section</th><th>Capture</th><th>Marked</th><th>Note</th><th></th></tr>";
+  const body = rows.map((m) => `<tr>${listTab === "todo"
+    ? `<td><label class="done"><input type="checkbox" data-id="${m.id}" ${m.done_UTC ? "checked" : ""}> ${m.done_UTC ? localTime(m.done_UTC) : ""}</label></td>`
+    : `<td><code>${escapeHtml(m.host)}</code></td>`}<td class="line">${escapeHtml(m.line_text)}</td><td>${escapeHtml(SECTION_NAME[m.section] ?? m.section)}</td><td>${capture(m)}</td><td>${localTime(m.created_UTC)}</td><td>${note(m)}</td><td class="actions">${open(m)}${remove(m)}</td></tr>`).join("");
+  $("#lists-table").innerHTML = `<thead>${head}</thead><tbody>${body || `<tr><td colspan="7">Nothing on this list yet. Use the Mark column in a report's Threats, Things worth a look or Who's who tab.</td></tr>`}</tbody>`;
+}
+$("#lists-tabs").onclick = (e) => { const b = e.target.closest(".tab"); if (b) { listTab = b.dataset.kind; showLists(); } };
+$("#lists-table").addEventListener("change", async (e) => {
+  const t = e.target;
+  if (t.classList.contains("note")) await api(`/api/marks/${t.dataset.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ note: t.value }) });
+  else if (t.type === "checkbox") { await api(`/api/marks/${t.dataset.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ done: t.checked }) }); showLists(); }
+});
+$("#lists-table").addEventListener("click", async (e) => {
+  const b = e.target.closest(".rm");
+  if (!b) return;
+  if (!b.classList.contains("btn-danger")) {
+    b.classList.add("btn-danger");
+    b.textContent = "Confirm";
+    setTimeout(() => { b.classList.remove("btn-danger"); b.textContent = "Remove"; }, 5000);
+    return;
+  }
+  await api(`/api/marks/${b.dataset.id}`, { method: "DELETE" });
+  showLists();
+});
+
 function route() {
-  const m = location.hash.match(/^#report\/(\d+)$/);
-  document.body.classList.toggle("report-open", !!m);
-  if (m) showReport(Number(m[1])).catch(() => {});
+  const m = location.hash.match(/^#report\/(\d+)(?:\/mark\/(\d+))?$/);
+  document.body.classList.toggle("report-open", !!m || location.hash === "#lists");
+  if (m) showReport(Number(m[1]), true, m[2] ? Number(m[2]) : null).catch(() => {});
+  else if (location.hash === "#lists") showLists().catch(() => {});
   else {
+    $("#lists-view").hidden = true;
     $("#report-view").hidden = true;
     loadList().catch(() => {});
     loadStatus();

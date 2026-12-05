@@ -77,6 +77,23 @@ const SCHEMA = [
     KEY (source),
     KEY (kind, value)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
+  // Whitelist / blacklist / to-do marks. No foreign key to captures on purpose: deleting a capture (by hand or by
+  // retention) must never delete its marks, so the capture name and the line text are copied in.
+  `CREATE TABLE IF NOT EXISTS marks (
+    id INT AUTO_INCREMENT PRIMARY KEY,
+    kind ENUM('whitelist','blacklist','todo') NOT NULL,
+    host VARCHAR(45) NULL,
+    capture_id INT NULL,
+    capture_name VARCHAR(255) NOT NULL,
+    section VARCHAR(80) NOT NULL,
+    line_text TEXT NOT NULL,
+    line_key CHAR(64) NOT NULL,
+    note VARCHAR(500) NULL,
+    done_UTC DATETIME NULL,
+    created_UTC DATETIME NOT NULL,
+    KEY (host),
+    KEY (capture_id, line_key)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
 ];
 
 export const pool = mysql.createPool({

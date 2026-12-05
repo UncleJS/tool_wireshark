@@ -15,6 +15,7 @@
   <header>
     <a href="#" class="brand" id="home">📡 Capture Analyser</a>
     <span class="tag">Who talks to what, why, and what looks harmful</span>
+    <a id="lists-link" class="btn" href="#lists" hidden>☰ Lists</a>
     <button id="theme" class="btn" type="button" title="Toggle light / dark">◐ Theme</button>
     <button id="logout" class="btn" type="button" hidden>Log out</button>
   </header>
@@ -54,6 +55,15 @@
         <button class="btn" id="rerun" type="button" title="Analyse this capture again with the current rules and lists">↻ Re-run analysis</button>
       </div>
       <article id="report" class="markdown"></article>
+    </section>
+    <section id="lists-view" hidden>
+      <div class="report-actions"><a class="btn" href="#">← All reports</a></div>
+      <article class="markdown">
+        <h1>Lists</h1>
+        <p>Whitelisted and blacklisted hosts are labelled in every report; to-dos point at one line of one report. Entries stay here when their capture is deleted; only <strong>Remove</strong> takes them away.</p>
+        <div id="lists-tabs" class="tabs" role="tablist"></div>
+        <table id="lists-table"></table>
+      </article>
     </section>
   </main>
 
