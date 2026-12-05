@@ -111,10 +111,17 @@ function detailCell(f: Finding, a: Analysis): string {
   return out.join("<br>");
 }
 
+/** Evidence that is a web address (VirusTotal / AbuseIPDB pages) becomes a clickable [link](url); the rest stays text. */
+function evidenceCell(ev: string): string {
+  if (!/^https:\/\/\S+$/.test(ev)) return esc(ev);
+  const href = ev.replace(/[()|<>\\[\]]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`);
+  return `[${esc(ev)}](${href})`;
+}
+
 function findingRows(list: Finding[], a: Analysis): string {
   if (!list.length) return "_None._\n";
   let s = "| Severity | What | Details | Source | When | Evidence |\n|---|---|---|---|---|---|\n";
-  for (const f of list) s += `| ${icon[f.severity]} | **${esc(f.title)}** | ${detailCell(f, a)} | ${sourceName[f.source]} | ${t(f.time)} | ${esc(f.evidence)} |\n`;
+  for (const f of list) s += `| ${icon[f.severity]} | **${esc(f.title)}** | ${detailCell(f, a)} | ${sourceName[f.source]} | ${t(f.time)} | ${evidenceCell(f.evidence)} |\n`;
   return s;
 }
 

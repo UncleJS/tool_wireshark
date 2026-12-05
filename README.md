@@ -37,7 +37,7 @@ Upload a Wireshark capture (`.pcap` / `.pcapng`) in your browser and get a plain
 ## What the report contains
 
 - **Summary**: time span, packet count, your machine, and a short list of what stood out.
-- **Threats and red flags** (high and medium): blocklist hits, Suricata IDS alerts, VirusTotal/AbuseIPDB verdicts, and built-in rules.
+- **Threats and red flags** (high and medium): blocklist hits, Suricata IDS alerts, VirusTotal/AbuseIPDB verdicts, and built-in rules. The Evidence column gives packet numbers or times; for VirusTotal and AbuseIPDB it is a link to that address's page, which opens in a new tab (also in the downloaded `.md`). Reports made before these links were added show them as links in the web view; re-run the capture to get them in its `.md` too.
 - **Who's who**: every host, with its role, the names seen for it, owner (RDAP), country, reputation and amount of data.
 - **Contacted without a DNS lookup**: internet addresses used directly, with both the *located* country (IP geolocation) and the *registered* country (RDAP).
 - **Conversations explained**: who started talking to whom, on which service, and a plain-English "why".
@@ -228,7 +228,7 @@ When the abuse.ch key is removed or rejected, the URLhaus and ThreatFox entries 
 
 ## Whitelist, blacklist and to-do
 
-In a report, every row in **Threats and red flags**, **Things worth a look** and **Who's who** has a **Mark** column with three buttons:
+In a report, every row in **Threats and red flags**, **Who's who**, **Contacted without a DNS lookup**, **Conversations explained** and **Things worth a look** has a **Mark** column with three buttons:
 
 | Button | Marks | Effect |
 |---|---|---|
@@ -237,6 +237,7 @@ In a report, every row in **Threats and red flags**, **Things worth a look** and
 | **☐ To-do** | That one line of that one report | Adds the line to the to-do list. |
 
 - Whitelist and blacklist are labels only: they don't change severities or findings.
+- The addresses a line offers come from the Host or Address column in Who's who and Contacted without a DNS lookup, from both From and To in Conversations explained, and from What and Details in the findings tabs.
 - If a line has more than one IP address, **White** or **Black** opens a list of them. Click each address to add it to or remove it from that list, use **All** to add every address, and **Close** when done. Addresses on the list light up green (whitelist) or red (blacklist). Lines without an IP address can only get a to-do.
 - A host is on one list at a time: blacklisting a whitelisted host moves it to the blacklist, and the other way round.
 - To remove a mark, click its button again, then click **Remove?** within 5 seconds.
@@ -248,7 +249,7 @@ Each report also has **Whitelist**, **Blacklist** and **To-do** tabs after its o
 
 Marks are kept in their own database table with no link to the captures. Deleting a capture, by hand or by `RETENTION_DAYS`, keeps its marks; the Lists page then shows "(capture deleted)". No retention setting or clean-up ever deletes a mark. A mark is deleted only when you take it off: clicking its lit button off in a report, toggling its address off in the address list, or **Remove** on the Lists page. Moving an address between the whitelist and blacklist only changes its list, and ticking a to-do as done only records the date. The one exception is `scripts/uninstall.sh --purge`, which wipes the whole database, marks included.
 
-**Filter**: a bar above the report tabs has **Hide whitelisted**, **Hide blacklisted** and **Hide to-do** buttons, plus **Hide all** and **Show all**. All are off by default, so every row shows. Turn on any combination to hide rows in Threats and red flags, Things worth a look and Who's who that carry those marks; a row with two marks is hidden if either is. While rows are hidden, the tab counts read "18 of 24" and the bar says how many rows are hidden. The browser remembers the choice for every report. **Open line** from the Lists page always shows its line, even if the filter would hide it.
+**Filter**: a bar above the report tabs has **Hide whitelisted**, **Hide blacklisted** and **Hide to-do** buttons, plus **Hide all** and **Show all**. All are off by default, so every row shows. Turn on any combination to hide rows in those five tabs that carry those marks; a row with two marks is hidden if either is. While rows are hidden, the tab counts read "18 of 24" and the bar says how many rows are hidden. The browser remembers the choice for every report. **Open line** from the Lists page always shows its line, even if the filter would hide it.
 
 A to-do finds its line by the line's text. If a re-run of the capture changes that text, the to-do stays on the list but **Open line** can no longer point at the row.
 

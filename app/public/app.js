@@ -324,8 +324,14 @@ let marks = [];
 async function loadMarks() { marks = await (await api("/api/marks")).json(); }
 
 /** Report sections whose rows get the mark controls. */
-const MARKABLE = new Set(["threats-and-red-flags", "things-worth-a-look", "whos-who"]);
-const SECTION_NAME = { "threats-and-red-flags": "Threats and red flags", "things-worth-a-look": "Things worth a look", "whos-who": "Who's who" };
+const MARKABLE = new Set(["threats-and-red-flags", "things-worth-a-look", "whos-who", "contacted-without-a-dns-lookup", "conversations-explained"]);
+const SECTION_NAME = {
+  "threats-and-red-flags": "Threats and red flags",
+  "things-worth-a-look": "Things worth a look",
+  "whos-who": "Who's who",
+  "contacted-without-a-dns-lookup": "Contacted without a DNS lookup",
+  "conversations-explained": "Conversations explained",
+};
 const IPV4 = /\b(?:25[0-5]|2[0-4]\d|1?\d?\d)(?:\.(?:25[0-5]|2[0-4]\d|1?\d?\d)){3}\b/g;
 const IPV6 = /(?<![\w:])(?:[0-9a-f]{0,4}:){2,7}[0-9a-f]{0,4}(?![\w:])/gi;
 /** IP addresses in a piece of text: IPv4, and IPv6 that is not a time (09:18:42) or a MAC address. */
@@ -335,10 +341,12 @@ function ipsIn(text) {
 }
 /** The row's text as stored with a to-do: its cells, without the marks cell. */
 const rowText = (tr) => [...tr.cells].filter((c) => !c.classList.contains("mark-cell")).map((c) => c.innerText.replace(/\s+/g, " ").trim()).join(" | ");
-/** Hosts a row is about: the Host cell in Who's who; in findings the What cell first, then Details. */
+/** Hosts a row is about: the Host / Address cell in Who's who and Contacted without a DNS lookup, From and To
+ *  in Conversations explained; in findings the What cell first, then Details. */
+const HOST_CELLS = { "whos-who": [0], "contacted-without-a-dns-lookup": [0], "conversations-explained": [0, 1] };
 function rowHosts(tr, section) {
   const cells = [...tr.cells];
-  const found = section === "whos-who" ? ipsIn(cells[0]?.innerText ?? "") : [...ipsIn(cells[1]?.innerText ?? ""), ...ipsIn(cells[2]?.innerText ?? "")];
+  const found = (HOST_CELLS[section] ?? [1, 2]).flatMap((i) => ipsIn(cells[i]?.innerText ?? ""));
   return [...new Set(found)];
 }
 const hostMark = (ip) => marks.find((m) => m.host === ip && (m.kind === "whitelist" || m.kind === "blacklist"));
@@ -397,6 +405,26 @@ function refreshMarks(el = $("#report")) {
 const MARK_TABS = [["whitelist", "Whitelist", "on the whitelist"], ["blacklist", "Blacklist", "on the blacklist"], ["todo", "To-do", "on the to-do list"]];
 
 /** Add the three tab sections (before the license footer) so buildTabs turns them into tabs. */
+/** Reports made before evidence links were written as [text](url): turn a web address that is the whole
+ *  Evidence cell into a link (https only, opened in a new tab). */
+function linkEvidence(el) {
+  for (const table of el.querySelectorAll("table")) {
+    const col = [...(table.tHead?.rows[0]?.cells ?? [])].findIndex((th) => th.textContent.trim() === "Evidence");
+    if (col < 0) continue;
+    for (const tr of table.tBodies[0]?.rows ?? []) {
+      const td = tr.cells[col];
+      const url = td?.textContent.trim();
+      if (!td || td.querySelector("a") || !/^https:\/\/\S+$/.test(url)) continue;
+      const a = document.createElement("a");
+      a.href = url;
+      a.target = "_blank";
+      a.rel = "noopener noreferrer";
+      a.textContent = url;
+      td.replaceChildren(a);
+    }
+  }
+}
+
 function addMarkSections(el) {
   const footer = [...el.children].reverse().find((n) => n.nodeName === "HR");
   for (const [kind, title] of MARK_TABS) {
@@ -696,6 +724,7 @@ async function showReport(id, fetchIt = true, markId = null) {
   $("#rerun").disabled = false;
   const el = $("#report");
   el.innerHTML = marked.parse(currentReport.markdown);
+  linkEvidence(el);
   addMarkSections(el);
   const tabs = buildTabs(el);
   el.querySelector(".tabs")?.before(searchBar(), filterBar());
@@ -738,7 +767,7 @@ async function showLists() {
   const body = rows.map((m) => `<tr>${listTab === "todo"
     ? `<td><label class="done"><input type="checkbox" data-id="${m.id}" ${m.done_UTC ? "checked" : ""}> ${m.done_UTC ? localTime(m.done_UTC) : ""}</label></td>`
     : `<td><code>${escapeHtml(m.host)}</code></td>`}<td class="line">${escapeHtml(m.line_text)}</td><td>${escapeHtml(SECTION_NAME[m.section] ?? m.section)}</td><td>${capture(m)}</td><td>${localTime(m.created_UTC)}</td><td>${note(m)}</td><td class="actions">${open(m)}${remove(m)}</td></tr>`).join("");
-  $("#lists-table").innerHTML = `<thead>${head}</thead><tbody>${body || `<tr><td colspan="7">Nothing on this list yet. Use the Mark column in a report's Threats, Things worth a look or Who's who tab.</td></tr>`}</tbody>`;
+  $("#lists-table").innerHTML = `<thead>${head}</thead><tbody>${body || `<tr><td colspan="7">Nothing on this list yet. Use the Mark column in a report's Threats, Who's who, Contacted without a DNS lookup, Conversations explained or Things worth a look tab.</td></tr>`}</tbody>`;
   $("#lists-table").querySelectorAll("textarea.note").forEach(growNote);
 }
 /** Notes grow with their text (multi-line); the box can also be dragged taller. */
