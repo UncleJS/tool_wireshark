@@ -104,14 +104,14 @@ async function loadList() {
       ? `<span class="pill high">${r.high_count ?? 0} high</span><span class="pill medium">${r.medium_count ?? 0} med</span><span class="pill low">${r.low_count ?? 0} low</span>`
       : "—";
     let st = r.status;
-    if (r.status === "processing") { st = `processing: ${r.stage ?? ""}`; active = true; }
+    if (r.status === "processing") { st = r.progress ? `Step ${r.progress.step} of ${r.progress.steps}: ${r.stage ?? ""}` : `processing: ${r.stage ?? ""}`; active = true; }
     if (r.status === "queued") { st = `queued${r.queue_position ? ` (#${r.queue_position})` : ""}`; active = true; }
     if (r.status === "failed") st = `failed: ${r.error ?? ""}`;
     const tr = document.createElement("tr");
     tr.dataset.id = r.id;
     tr.innerHTML = `<td>${r.id}</td><td>${escapeHtml(r.original_name)}<br><small>${size(r.size_bytes)}</small></td>
       <td>${localTime(r.uploaded_UTC)}</td><td>${r.packet_count ?? "—"}</td><td>${pills}</td>
-      <td class="st-${r.status}">${escapeHtml(st)}</td>
+      <td class="st-${r.status}">${escapeHtml(st)}${r.status === "processing" && r.progress ? progressHtml(r.progress) : ""}</td>
       <td class="actions">${r.status === "done" ? `<a class="btn btn-primary" href="#report/${r.id}">View</a> <a class="btn" href="/api/captures/${r.id}/report.md">.md</a> ` : ""}${r.status !== "processing" ? (armed.has(r.id) ? `<button class="btn del btn-danger" type="button">Confirm</button>` : `<button class="btn del" type="button">Delete</button>`) : ""}</td>`;
     const del = tr.querySelector(".del");
     if (del) del.onclick = () => deleteRow(del, r.id);
@@ -119,6 +119,29 @@ async function loadList() {
   }
   clearTimeout(pollTimer);
   if (active && location.hash === "") pollTimer = setTimeout(loadList, 2000);
+}
+
+/** Duration as "1 h 5 min", "12 min 5 s" or "40 s". */
+function duration(ms) {
+  const t = Math.max(0, Math.round(ms / 1000)), h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = t % 60;
+  return h ? `${h} h ${m} min` : m ? `${m} min ${sec} s` : `${sec} s`;
+}
+
+/** Count, time-left estimate, overall bar and elapsed time for a capture being analysed. */
+function progressHtml(p) {
+  const parts = [];
+  if (p.total) {
+    parts.push(`${p.done} of ${p.total}`);
+    if (p.done > 0 && p.done < p.total) {
+      const left = (p.total - p.done) * (p.step_elapsed_ms / p.done);
+      parts.push(left < 60000 ? "under a minute left" : `about ${Math.round(left / 60000)} min left`);
+    }
+  }
+  const frac = (p.step - 1 + (p.total ? p.done / p.total : 0)) / p.steps;
+  const pct = Math.round(frac * 100);
+  return `${parts.length ? `<div class="prog-detail">${parts.join(" · ")}</div>` : ""}
+    <div class="prog-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><span style="width:${pct}%"></span></div>
+    <div class="prog-detail">${pct}% · elapsed ${duration(p.elapsed_ms)}</div>`;
 }
 
 /** First click arms the button ("Confirm"), the second within 5 s deletes. Armed ids survive list refreshes. */

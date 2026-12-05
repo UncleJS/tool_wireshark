@@ -49,7 +49,25 @@ export interface Analysis {
   blocklists: { label: string; entries: number; error: string | null }[];
 }
 
-type Progress = (stage: string) => Promise<void> | void;
+/** Progress of one analysis: which step, and for lookup steps how many items are done. */
+export interface Progress {
+  /** Start step `step` of STEPS; `total` is the number of items it will work through, if known. */
+  step(step: number, stage: string, total?: number): Promise<void>;
+  /** `done` items of the current step are finished. */
+  tick(done: number): void;
+}
+
+/** Steps 1-9 happen here; step 10 is writing the report (server.ts). */
+export const STEPS = 10;
+
+/** Run fn over items with limited concurrency, reporting how many are done. */
+async function eachWithProgress<T>(items: T[], limit: number, progress: Progress, fn: (t: T) => Promise<void>): Promise<void> {
+  let done = 0;
+  await mapLimit(items, limit, async (t) => {
+    await fn(t);
+    progress.tick(++done);
+  });
+}
 
 function decideRoles(ex: Extract, hosts: Map<string, Host>): string | undefined {
   // "You": the private IPv4 host with the most distinct peers.
@@ -118,7 +136,7 @@ function explain(f: Flow, hosts: Map<string, Host>): ExplainedFlow {
 
 export async function analyse(file: string, workDir: string, progress: Progress): Promise<Analysis> {
   const notes: string[] = [];
-  await progress("Reading packets with tshark");
+  await progress.step(1, "Reading packets with tshark");
   const ex = await extract(file);
 
   // ---- hosts
@@ -149,22 +167,23 @@ export async function analyse(file: string, workDir: string, progress: Progress)
 
   // ---- online lookups
   const external = [...hosts.values()].filter((h) => h.scope === "public").sort((a, b) => b.bytes - a.bytes);
-  await progress(`Looking up owners of ${external.length} internet addresses (RDAP)`);
-  await mapLimit(external.slice(0, 300), 4, async (h) => {
+  const rdapList = external.slice(0, 300);
+  await progress.step(2, "Looking up owners of internet addresses (RDAP)", rdapList.length);
+  await eachWithProgress(rdapList, 4, progress, async (h) => {
     h.rdap = await rdap(h.ip);
   });
   if (external.length > 300) notes.push(`Only the 300 busiest internet addresses were looked up in RDAP (${external.length} in total).`);
 
-  await progress("Reverse DNS for unnamed addresses");
   const unnamed = [...hosts.values()].filter((h) => !h.names.length && (h.scope === "public" || h.scope === "private")).slice(0, 200);
-  await mapLimit(unnamed, 8, async (h) => {
+  await progress.step(3, "Reverse DNS for unnamed addresses", unnamed.length);
+  await eachWithProgress(unnamed, 8, progress, async (h) => {
     h.rdns = await reverseDns(h.ip);
   });
 
   const noDns = external.filter((h) => h.noDns);
   if (noDns.length) {
-    await progress(`Geolocating ${noDns.length} addresses used without a DNS lookup`);
-    const geo = await geolocate(noDns.map((h) => h.ip));
+    await progress.step(4, "Geolocating addresses used without a DNS lookup", noDns.length);
+    const geo = await geolocate(noDns.map((h) => h.ip), (done) => progress.tick(done));
     for (const h of noDns) h.geo = geo.get(h.ip);
   }
 
@@ -182,7 +201,7 @@ export async function analyse(file: string, workDir: string, progress: Progress)
 
   // ---- threat checks
   const findings: Finding[] = [];
-  await progress("Checking public blocklists");
+  await progress.step(5, "Checking public blocklists");
   for (const h of external) {
     h.blocklists = await matchIp(h.ip);
     if (h.blocklists.length) {
@@ -240,7 +259,7 @@ export async function analyse(file: string, workDir: string, progress: Progress)
     });
   }
 
-  await progress("Running Suricata IDS (Emerging Threats rules)");
+  await progress.step(6, "Running Suricata IDS (Emerging Threats rules)");
   const suricata = await suricataScan(file, path.join(workDir, "suricata"));
   if (suricata.error) notes.push(`Suricata: ${suricata.error.split("\n")[0].slice(0, 300)}`);
   const bySig = new Map<number, typeof suricata.alerts>();
@@ -260,12 +279,13 @@ export async function analyse(file: string, workDir: string, progress: Progress)
     });
   }
 
-  await progress("Built-in heuristics");
+  await progress.step(7, "Built-in heuristics");
   findings.push(...heuristics(ex, label));
 
   if (ABUSE_KEY) {
-    await progress(`AbuseIPDB reputation for ${Math.min(external.length, 100)} addresses`);
-    await mapLimit(external.slice(0, 100), 4, async (h) => {
+    const abuseList = external.slice(0, 100);
+    await progress.step(8, "AbuseIPDB reputation of addresses", abuseList.length);
+    await eachWithProgress(abuseList, 4, progress, async (h) => {
       h.abuse = await abuseIpDb(h.ip);
       if (h.abuse && !h.abuse.error && h.abuse.score >= 25) {
         findings.push({
@@ -287,9 +307,10 @@ export async function analyse(file: string, workDir: string, progress: Progress)
     const ranked = [...external].sort((a, b) => Number(b.blocklists.length > 0) - Number(a.blocklists.length > 0) || Number(b.noDns) - Number(a.noDns) || b.bytes - a.bytes);
     const flaggedDomains = findings.filter((f) => f.source === "blocklist" && f.title.startsWith("Known-bad domain")).map((f) => f.title.split(": ")[1]);
     const items: { kind: "ip" | "domain"; value: string }[] = [...flaggedDomains.map((d) => ({ kind: "domain" as const, value: d })), ...ranked.map((h) => ({ kind: "ip" as const, value: h.ip }))].slice(0, VT_MAX);
-    await progress(`VirusTotal reputation for ${items.length} item(s) (free tier: 4 per minute)`);
-    for (const it of items) {
+    await progress.step(9, "VirusTotal reputation (free tier: 4 per minute)", items.length);
+    for (const [n, it] of items.entries()) {
       const r = await virusTotal(it.kind, it.value);
+      progress.tick(n + 1);
       if (it.kind === "ip") hosts.get(it.value)!.vt = r;
       if (r && !r.error && r.malicious + r.suspicious > 0) {
         findings.push({

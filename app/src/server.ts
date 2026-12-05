@@ -9,7 +9,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import express, { type NextFunction, type Request, type Response } from "express";
 import multer from "multer";
-import { analyse } from "./analyse.js";
+import { analyse, STEPS, type Progress } from "./analyse.js";
 import { blocklistStatus, startBlocklistTimer } from "./blocklists.js";
 import { initDb, pool } from "./db.js";
 import { ABUSE_KEY, VT_KEY } from "./enrich.js";
@@ -35,10 +35,21 @@ const queue: number[] = [];
 let busy = false;
 let current: number | null = null;
 
-async function setStage(id: number, stage: string) {
-  log(`capture ${id}: ${stage}`);
-  await pool.query("UPDATE captures SET stage=? WHERE id=?", [stage.slice(0, 120), id]);
-}
+/** Live progress of the capture being analysed. Kept in memory: ticks are too frequent for the DB. */
+interface LiveProgress { id: number; step: number; total: number | null; done: number; started: number; stepStarted: number }
+let live: LiveProgress | null = null;
+
+const progressFor = (id: number): Progress => ({
+  async step(step, stage, total) {
+    const now = Date.now();
+    live = { id, step, total: total ?? null, done: 0, started: live?.id === id ? live.started : now, stepStarted: now };
+    log(`capture ${id}: step ${step}/${STEPS} ${stage}${total !== undefined ? ` (${total})` : ""}`);
+    await pool.query("UPDATE captures SET stage=? WHERE id=?", [stage.slice(0, 120), id]);
+  },
+  tick(done) {
+    if (live?.id === id) live.done = done;
+  },
+});
 
 async function runOne(id: number) {
   const [rows] = await pool.query("SELECT * FROM captures WHERE id=?", [id]);
@@ -49,8 +60,9 @@ async function runOne(id: number) {
   const workDir = path.join(DIRS.work, String(id));
   try {
     await fsp.mkdir(workDir, { recursive: true });
-    const a = await analyse(file, workDir, (s) => setStage(id, s));
-    await setStage(id, "Writing report");
+    const progress = progressFor(id);
+    const a = await analyse(file, workDir, progress);
+    await progress.step(STEPS, "Writing the report");
     const md = renderReport(a, cap.original_name, new Date());
     const reportName = `${id}-${safeName(cap.original_name).replace(/\.(pcapng|pcap|cap)$/i, "")}.md`;
     await fsp.writeFile(path.join(DIRS.reports, reportName), md);
@@ -89,6 +101,7 @@ async function runOne(id: number) {
     log(`capture ${id}: failed: ${(err as Error).stack ?? err}`);
     await pool.query("UPDATE captures SET status='failed', stage=NULL, error=?, finished_UTC=UTC_TIMESTAMP() WHERE id=?", [(err as Error).message.slice(0, 2000), id]);
   } finally {
+    if (live?.id === id) live = null;
     await fsp.rm(workDir, { recursive: true, force: true });
   }
 }
@@ -321,6 +334,7 @@ app.get(
               r.high_count, r.medium_count, r.low_count
        FROM captures c LEFT JOIN reports r ON r.capture_id=c.id ORDER BY c.id DESC LIMIT 500`,
     );
+    const lv = live as LiveProgress | null; // assigned inside callbacks, which TypeScript does not track
     res.json(
       (rows as any[]).map((r) => ({
         ...r,
@@ -329,6 +343,10 @@ app.get(
         uploaded_UTC: iso(r.uploaded_UTC),
         finished_UTC: iso(r.finished_UTC),
         queue_position: queue.indexOf(r.id) >= 0 ? queue.indexOf(r.id) + 1 : null,
+        progress:
+          r.status === "processing" && lv && lv.id === r.id
+            ? { step: lv.step, steps: STEPS, done: lv.done, total: lv.total, step_elapsed_ms: Date.now() - lv.stepStarted, elapsed_ms: Date.now() - lv.started }
+            : null,
       })),
     );
   }),

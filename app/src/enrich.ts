@@ -100,7 +100,7 @@ export interface Geo {
   error?: string;
 }
 
-export async function geolocate(ips: string[]): Promise<Map<string, Geo>> {
+export async function geolocate(ips: string[], onDone?: (done: number) => void): Promise<Map<string, Geo>> {
   const out = new Map<string, Geo>();
   const missing: string[] = [];
   for (const ip of ips) {
@@ -108,6 +108,7 @@ export async function geolocate(ips: string[]): Promise<Map<string, Geo>> {
     if (c) out.set(ip, c);
     else missing.push(ip);
   }
+  onDone?.(out.size);
   for (let i = 0; i < missing.length; i += 100) {
     const batch = missing.slice(i, i + 100);
     try {
@@ -126,6 +127,7 @@ export async function geolocate(ips: string[]): Promise<Map<string, Geo>> {
     } catch (err) {
       batch.forEach((ip) => out.set(ip, { error: (err as Error).message }));
     }
+    onDone?.(out.size);
   }
   return out;
 }

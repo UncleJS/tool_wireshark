@@ -47,3 +47,7 @@ th { background: var(--panel-2); }
 .markdown h2 { border-bottom: 1px solid var(--border); padding-bottom: .3rem; margin-top: 2rem; }
 .markdown .mermaid { background: var(--panel-2); border-radius: 8px; padding: 1rem; overflow-x: auto; }
 button.btn.del { min-width: 5.5rem; }
+
+.prog-detail { font-size: 0.85em; color: var(--muted); margin-top: 0.2rem; }
+.prog-bar { height: 6px; background: var(--border); border-radius: 3px; overflow: hidden; margin-top: 0.3rem; max-width: 22rem; }
+.prog-bar > span { display: block; height: 100%; background: var(--info); transition: width 0.4s; }
