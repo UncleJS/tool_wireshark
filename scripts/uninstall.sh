@@ -40,6 +40,7 @@ systemctl --user stop 'wireshark-test-runner@*.service' 2>/dev/null || true
 systemctl --user reset-failed "${TEST_SERVICES[@]}" 'wireshark-test-runner@*.service' 2>/dev/null || true
 podman pod rm -f "$TEST_POD" >/dev/null 2>&1 || true
 ids=$(podman ps -aq --filter "label=$TEST_LABEL"); [ -z "$ids" ] || podman rm -f $ids >/dev/null 2>&1 || true
+podman rm -f "$TEST_MUTATION_CONTAINER" >/dev/null 2>&1 || true
 for img in "${TEST_IMAGES[@]}"; do podman rmi -f "$img" >/dev/null 2>&1 || true; done
 ids=$(podman images -aq --filter "label=$TEST_LABEL" | sort -u); [ -z "$ids" ] || podman rmi -f $ids >/dev/null 2>&1 || true
 for s in "${TEST_SECRETS[@]}"; do podman secret rm "$s" >/dev/null 2>&1 || true; done

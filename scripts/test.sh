@@ -4,7 +4,7 @@
 source "$(dirname "${BASH_SOURCE[0]}")/common.sh"
 
 usage() { cat <<USAGE
-Usage: scripts/test.sh [--unit-only | --e2e-only] [--keep]
+Usage: scripts/test.sh [--unit-only | --e2e-only | --mutation] [--keep]
 Run the tests, all in containers:
   1. unit tests: builds the "test" stage of app/Containerfile (image removed afterwards)
      (the e2e tests build their own image $TEST_APP_IMAGE from the working tree every run;
@@ -16,20 +16,28 @@ The real pod, volumes and secrets are never touched: everything test-related is 
 The e2e stack is removed at the end (also on failure or Ctrl-C); --unit-only never touches it.
   --unit-only  only the unit tests
   --e2e-only   only the end-to-end tests
-  --keep       keep the e2e pod, volumes, secrets, images and units for debugging
+  --mutation   only mutation testing (Stryker on the compiled cleanup module, in a container built from
+               the "mutation" stage of app/Containerfile; takes about 13 minutes). The HTML report is
+               copied to reports/mutation/mutation.html and the score is printed; there is no pass/fail
+               threshold, the exit code is non-zero only if Stryker fails. Exclusive with --unit-only
+               and --e2e-only.
+  --keep       keep the e2e pod, volumes, secrets, images and units (or the mutation container and
+               image) for debugging
                (remove them later with scripts/uninstall.sh)
 Exit code 0 = everything passed.
 USAGE
 }
-UNIT=1; E2E=1; KEEP=0
+UNIT=1; E2E=1; KEEP=0; MUT=0; ONLY=0
 for a in "$@"; do case "$a" in
   -h|--help) usage; exit 0;;
-  --unit-only) E2E=0;;
-  --e2e-only) UNIT=0;;
+  --unit-only) E2E=0; ONLY=1;;
+  --e2e-only) UNIT=0; ONLY=1;;
+  --mutation) MUT=1;;
   --keep) KEEP=1;;
   *) usage >&2; exit 2;;
 esac; done
 [ "$UNIT" = 1 ] || [ "$E2E" = 1 ] || { usage >&2; exit 2; }
+[ "$MUT" = 0 ] || [ "$ONLY" = 0 ] || { echo "--mutation cannot be combined with --unit-only or --e2e-only" >&2; usage >&2; exit 2; }
 check_prereqs
 command -v curl >/dev/null || die "curl is required to wait for the test app"
 
@@ -73,6 +81,40 @@ wait_health() {
   done
   return 1
 }
+
+# ---------------------------------------------------------------- mutation testing (--mutation only)
+if [ "$MUT" = 1 ]; then
+  grep -qiE '^FROM .* AS mutation[[:space:]]*$' app/Containerfile \
+    || die "app/Containerfile has no 'mutation' stage (FROM ... AS mutation)"
+  REPORT_DIR="$REPO_ROOT/reports/mutation"
+  MUT_LOG="$REPORT_DIR/stryker.log"
+  mkdir -p "$REPORT_DIR"
+  mutation_cleanup() {
+    podman rm -f "$TEST_MUTATION_CONTAINER" >/dev/null 2>&1 || true
+    podman rmi -f "$TEST_MUTATION_IMAGE" >/dev/null 2>&1 || true
+    ids=$(podman images -aq --filter "label=$TEST_LABEL" | sort -u); [ -z "$ids" ] || podman rmi -f $ids >/dev/null 2>&1 || true
+  }
+  if [ "$KEEP" = 1 ]; then trap 'exit 130' INT TERM
+  else trap 'mutation_cleanup; exit 130' INT TERM; trap 'rc=$?; trap - EXIT; mutation_cleanup; exit $rc' EXIT; fi
+  log "Mutation testing: building the mutation stage of app/Containerfile"
+  podman build --target mutation --label "$TEST_LABEL" -t "$TEST_MUTATION_IMAGE" -f app/Containerfile app \
+    || die "building the mutation image failed"
+  podman rm -f "$TEST_MUTATION_CONTAINER" >/dev/null 2>&1 || true
+  log "Mutation testing: running Stryker (about 13 minutes)"
+  rc=0
+  podman run --name "$TEST_MUTATION_CONTAINER" --label "$TEST_LABEL" "$TEST_MUTATION_IMAGE" 2>&1 | tee "$MUT_LOG" || rc=${PIPESTATUS[0]}
+  mkdir -p "$REPORT_DIR"
+  if podman cp "$TEST_MUTATION_CONTAINER:/src/reports/mutation/mutation.html" "$REPORT_DIR/mutation.html" >/dev/null 2>&1; then
+    log "Mutation report: $REPORT_DIR/mutation.html"
+  else
+    log "No mutation report was produced"
+  fi
+  score=$(grep -E '^ *All files' "$MUT_LOG" | head -1 || true)
+  [ -z "$score" ] || log "Mutation score: $score"
+  if [ "$rc" != 0 ]; then log "FAILED: Stryker exited with code $rc"; exit "$rc"; fi
+  log "Mutation testing finished"
+  exit 0
+fi
 
 # ---------------------------------------------------------------- 1. unit tests
 if [ "$UNIT" = 1 ]; then
