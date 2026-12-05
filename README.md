@@ -52,6 +52,21 @@ Built-in rules look for plaintext logins (FTP, Telnet, POP3, IMAP, SMTP, HTTP Ba
 
 [↑ Back to TOC](#table-of-contents)
 
+## Screenshots
+
+![Summary Page](summary.png)
+
+![Threads & Red Flags](threatsRedFlags.png)
+
+![Things Worth a Look](thingsWorthLook.png)
+
+![Direct IP without DNS](directIP.png)
+
+![Timeline](timeline.png)
+
+
+
+
 ## How it works
 
 ```mermaid
@@ -63,6 +78,8 @@ flowchart LR
   SUR --> VOL
   APP -->|RDAP, rDNS, geolocation,<br/>blocklists, VirusTotal, AbuseIPDB| NET((Internet))
 ```
+
+---
 
 ```mermaid
 sequenceDiagram
