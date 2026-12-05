@@ -26,6 +26,7 @@ Upload a Wireshark capture (`.pcap` / `.pcapng`) in your browser and get a plain
   - [Remove a key](#remove-a-key)
   - [How the abuse.ch lists are matched](#how-the-abusech-lists-are-matched)
 - [Reading a report](#reading-a-report)
+  - [Host map](#host-map)
 - [Deleting captures](#deleting-captures)
 - [Whitelist, blacklist and to-do](#whitelist-blacklist-and-to-do)
 - [Search](#search)
@@ -42,7 +43,7 @@ Upload a Wireshark capture (`.pcap` / `.pcapng`) in your browser and get a plain
 - **Who's who**: every host, with its role, the names seen for it, owner (RDAP), country, reputation and amount of data.
 - **Contacted without a DNS lookup**: internet addresses used directly, with both the *located* country (IP geolocation) and the *registered* country (RDAP).
 - **Conversations explained**: who started talking to whom, on which service, and a plain-English "why".
-- **Host map**: a Mermaid diagram of the busiest conversations; hosts involved in threats are drawn in red.
+- **Host map**: who talks to whom, one line per pair of hosts with its services and data. The web view is interactive (graph, radial, Sankey and matrix views, filters, host details; see [Host map](#host-map)). The `.md` gets a Mermaid flowchart, with the less busy hosts merged by owner, and a Mermaid Sankey diagram of where the data went. Hosts and lines in a threat finding are red.
 - **Timeline**: first contact with each host, new DNS names, and findings.
 - **Things worth a look**: low-risk and informational findings.
 - **How this report was made**: which sources were used, and what was skipped.
@@ -229,6 +230,23 @@ In the report list, **View** opens a finished capture's report and **.md** downl
 
 [↑ Back to TOC](#table-of-contents)
 
+### Host map
+
+The **Host map** tab draws every host pair in the capture (loopback traffic left out). Arrows point from the host that started the conversation, and thicker lines carried more data.
+
+- **Views**:
+  - **Graph**: hosts in blocks: local network on the left, your machine in the middle, internet hosts on the right (grouped by owner), and multicast / broadcast below. Bigger hosts sent and received more; thicker lines carried more data. Line labels show when there are 24 lines or fewer; otherwise hover or click a line.
+  - **Radial**: your machine in the centre, local hosts on the next ring, and internet hosts on the outer ring, sorted by owner.
+  - **Sankey**: the data from the hosts that started conversations, through the service, to who runs the destination. Each column shows up to 12 entries; the rest are merged into "Other".
+  - **Matrix**: rows are the hosts that started conversations and columns the hosts they talked to. Darker cells carried more data. It shows up to 30 × 30.
+  - **Static (as in .md)**: the Mermaid diagrams exactly as they appear in the downloaded file.
+- **Filters**: show or hide local, internet and multicast hosts, **Threats only**, one **Service**, and **Hide hosts under** a traffic size. When a capture has more than 150 hosts, the map opens with a threshold that shows about the busiest 150. **Find host** highlights hosts whose name, IP address or owner matches, and dims the rest. **Fit** fits the graph to the window, and **Reset** clears the filters. The report's **Hide whitelisted / blacklisted** filter applies to the map too.
+- **Details**: click a host for its names, owner, country, data, blocklist hits and the hosts it talks with. Its **✓ White**, **⛔ Black** and **☐ To-do** buttons work like the ones on report rows: click a lit button, then **Remove?**, to take the mark off. **Find in report** searches the report's tables for the host. Click a line or a matrix cell for that pair's services, ports, data each way, packets, connections and first and last time.
+- **Colours**: blue for your machine, green for local, light blue for internet, grey for multicast, and red for anything in a threat finding. A double ring means whitelisted, and a dashed ring means blacklisted.
+- Reports made before the interactive map existed show the static diagram with a hint. Re-run them to get the interactive map.
+
+[↑ Back to TOC](#table-of-contents)
+
 ## Deleting captures
 
 - Each capture in the list has a **Delete** button; click it, then click **Confirm** within 5 seconds. It removes the capture file, its report and its findings. A capture that is being analysed can't be deleted until it has finished.
@@ -336,6 +354,7 @@ Blocklists: abuse.ch Feodo Tracker, Spamhaus DROP and FireHOL level 1, plus abus
 | `GET /api/captures` | Captures with status, stage and finding counts. |
 | `GET /api/captures/:id/report` | Report as JSON (`markdown`, `file_name`, `original_name`). |
 | `GET /api/captures/:id/report.md` | Report as a Markdown download. |
+| `GET /api/captures/:id/hostmap` | Host map data: `{ version, me, nodes: [{ ip, name, names, owner, scope, group, country, bytes, peers, flagged, blocklists, noDns }], edges: [{ source, target, services, ports, bytes, bytesToServer, bytesToClient, packets, flows, connections, resets, established, flagged, first_UTC, last_UTC }], totals }`. 404 for reports made before it was stored. |
 | `POST /api/captures/:id/rerun` | Queues the capture for analysis again; returns 202 `{ id }`. 409 if it is already queued or being analysed, 410 if the capture file is gone. |
 | `GET /api/captures/:id/packets?q=…&mode=any\|all` | Searches the capture file's packets for the space-separated terms (IP addresses match source or destination; words match packet bytes, protocol or summary, case ignored). Returns `{ packets: [{ no, time_UTC, src, dst, proto, len, info }], more, timed_out, limit }`; at most 1,000 packets, 2-minute limit. 410 if the file is gone. |
 | `DELETE /api/captures/:id` | Deletes the capture, its report and findings (409 while it is being analysed). Its marks are kept. |

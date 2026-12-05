@@ -7,10 +7,17 @@ import { sourceLabel } from "./blocklists.js";
 import type { Flow } from "./extract.js";
 import { portMeaning, upTo, type Finding } from "./heuristics.js";
 import { bytes, duration, formatInZone, fromEpoch, REPORT_TZ } from "./time.js";
+import { buildHostMap, flaggedHosts, type HostMap, type MapGroup } from "./hostmap.js";
 
 const MAX_FLOWS = 100;
 const MAX_TIMELINE = 150;
-const MAX_MAP_EDGES = 40;
+/** Hosts drawn on their own in the Markdown map; the rest are merged by owner (internet) or group (local, multicast). */
+const MAP_HOSTS = 30;
+/** Owners of merged internet hosts drawn as their own node; the rest become one "+N more hosts" node. */
+const MAP_OWNERS = 8;
+const MAP_EDGES = 60;
+/** Nodes per column in the Sankey diagram; the rest are merged into "Other …". */
+const SANKEY_PER_COLUMN = 10;
 
 /** Make text from the capture safe in Markdown: no raw HTML, no links, no column breaks. */
 const esc = (s: string) =>
@@ -133,13 +140,128 @@ function mermaidLabel(s: string) {
   return s.replace(/["<>]/g, "'").replace(/[\[\]{}()]/g, " ").slice(0, 60);
 }
 
+/** One node of the Markdown map: a single host, or several merged into one. */
+interface DrawNode { id: string; label: string; group: MapGroup; flagged: boolean }
+
+/** The host map as a Mermaid flowchart: one line per host pair, busiest hosts on their own, the rest merged. */
+function mermaidMap(m: HostMap): { lines: string[]; note: string } {
+  const keep = new Set<string>(m.nodes.filter((n) => n.group === "you" || n.flagged).map((n) => n.ip));
+  for (const n of m.nodes) if (keep.size < MAP_HOSTS) keep.add(n.ip);
+  // Merged hosts: internet ones by owner (busiest owners first), local and multicast ones by group.
+  const mergeKey = (n: HostMap["nodes"][number]) => (n.group === "internet" ? `owner:${n.owner ?? "Unknown owner"}` : `group:${n.group}`);
+  const ownerBytes = new Map<string, number>();
+  for (const n of m.nodes) if (!keep.has(n.ip) && n.group === "internet") ownerBytes.set(mergeKey(n), (ownerBytes.get(mergeKey(n)) ?? 0) + n.bytes);
+  const owners = new Set([...ownerBytes].sort((x, y) => y[1] - x[1]).slice(0, MAP_OWNERS).map(([k]) => k));
+  const nodeOf = new Map<string, string>();
+  const draw = new Map<string, DrawNode & { count: number; name: string }>();
+  for (const n of m.nodes) {
+    let key: string;
+    if (keep.has(n.ip)) key = `ip:${n.ip}`;
+    else if (n.group === "internet") key = owners.has(mergeKey(n)) ? mergeKey(n) : "more:internet";
+    else key = mergeKey(n);
+    nodeOf.set(n.ip, key);
+    const d = draw.get(key);
+    if (d) d.count++;
+    else draw.set(key, { id: mermaidId(draw.size), label: "", group: n.group, flagged: keep.has(n.ip) && n.flagged, count: 1, name: keep.has(n.ip) ? n.name : n.owner ?? "Unknown owner" });
+  }
+  for (const [key, d] of draw) {
+    if (key.startsWith("ip:")) {
+      const ip = key.slice(3);
+      d.label = d.name === ip ? ip : `${mermaidLabel(d.name)}<br/>${ip}`;
+    } else if (key.startsWith("owner:")) d.label = `${mermaidLabel(d.name)}<br/>${d.count} host${d.count === 1 ? "" : "s"}`;
+    else if (key === "more:internet") d.label = `+${d.count} more internet host${d.count === 1 ? "" : "s"}`;
+    else d.label = `${d.count} more ${d.group === "lan" ? "local" : "multicast / broadcast"} host${d.count === 1 ? "" : "s"}`;
+  }
+  // One line per pair of drawn nodes.
+  const lines = new Map<string, { from: string; to: string; bytes: number; svc: Map<string, number>; flagged: boolean }>();
+  let inside = 0;
+  for (const e of m.edges) {
+    const from = nodeOf.get(e.source)!, to = nodeOf.get(e.target)!;
+    if (from === to) { inside++; continue; }
+    const k = `${from}\n${to}`;
+    const l = lines.get(k) ?? { from, to, bytes: 0, svc: new Map<string, number>(), flagged: false };
+    l.bytes += e.bytes;
+    l.flagged ||= e.flagged;
+    e.services.forEach((s, i) => l.svc.set(s, (l.svc.get(s) ?? 0) + (i === 0 ? e.bytes : 0)));
+    lines.set(k, l);
+  }
+  const all = [...lines.values()].sort((x, y) => y.bytes - x.bytes);
+  const shown = all.slice(0, MAP_EDGES);
+  const used = new Set(shown.flatMap((l) => [l.from, l.to]));
+  const out = ["flowchart LR"];
+  const titles: Record<MapGroup, string> = { you: "Your machine", lan: "Local network", internet: "Internet", other: "Multicast / broadcast" };
+  for (const g of ["you", "lan", "internet", "other"] as MapGroup[]) {
+    const list = [...draw].filter(([k, d]) => d.group === g && used.has(k));
+    if (!list.length) continue;
+    out.push(`  subgraph ${g}["${titles[g]}"]`);
+    for (const [k, d] of list) out.push(k.startsWith("ip:") ? `    ${d.id}["${d.label}"]` : `    ${d.id}(["${d.label}"])`);
+    out.push("  end");
+  }
+  const max = shown[0]?.bytes || 1;
+  const styles: string[] = [];
+  shown.forEach((l, i) => {
+    const svc = [...l.svc].sort((x, y) => y[1] - x[1]).map(([s]) => s);
+    const label = `${svc.slice(0, 3).map(mermaidLabel).join(", ")}${svc.length > 3 ? ` +${svc.length - 3}` : ""} · ${bytes(l.bytes)}`;
+    out.push(`  ${draw.get(l.from)!.id} -->|"${label}"| ${draw.get(l.to)!.id}`);
+    const w = l.bytes >= max / 4 ? 5 : l.bytes >= max / 50 ? 3 : 1.5;
+    styles.push(`  linkStyle ${i} stroke-width:${w}px${l.flagged ? ",stroke:#f87171" : ""}`);
+  });
+  out.push(...styles);
+  const red = [...draw].filter(([k, d]) => d.flagged && used.has(k)).map(([, d]) => d.id);
+  if (red.length) out.push("  classDef threat fill:#7f1d1d,stroke:#f87171,color:#fff", `  class ${red.join(",")} threat`);
+  const single = [...draw.keys()].filter((k) => k.startsWith("ip:")).length;
+  const merged = m.nodes.length - single;
+  const parts = [`${m.totals.hosts} host${m.totals.hosts === 1 ? "" : "s"} and ${m.totals.edges} host pair${m.totals.edges === 1 ? "" : "s"} in this capture.`];
+  if (m.truncated) parts.push(`The ${m.truncated} least busy pairs are left out of the map.`);
+  if (merged) parts.push(`The ${single} busiest hosts and those in a threat finding are drawn on their own; the other ${merged} are merged by owner (internet) or by group (rounded boxes).`);
+  if (all.length > shown.length) parts.push(`Only the ${shown.length} busiest of ${all.length} lines are drawn.`);
+  if (inside) parts.push(`${inside} conversation${inside === 1 ? "" : "s"} between hosts merged into the same box ${inside === 1 ? "is" : "are"} not drawn.`);
+  return { lines: out, note: `_${parts.join(" ")}_` };
+}
+
+/** Where the data went, as a Mermaid Sankey diagram: client → service → destination owner (or name), in KiB. */
+function mermaidSankey(m: HostMap): string[] {
+  const node = new Map(m.nodes.map((n) => [n.ip, n]));
+  const clientOf = (ip: string) => { const n = node.get(ip)!; return n.group === "you" ? `Your machine (${n.name === ip ? ip : n.name})` : n.name; };
+  const destOf = (ip: string) => { const n = node.get(ip)!; return n.group === "internet" ? n.owner ?? n.name : n.name; };
+  const svcOf = (e: HostMap["edges"][number]) => e.services[0] ?? "Unknown";
+  const top = (f: (e: HostMap["edges"][number]) => string, other: string) => {
+    const t = new Map<string, number>();
+    for (const e of m.edges) t.set(f(e), (t.get(f(e)) ?? 0) + e.bytes);
+    const keep = new Set([...t].sort((x, y) => y[1] - x[1]).slice(0, SANKEY_PER_COLUMN).map(([k]) => k));
+    return (e: HostMap["edges"][number]) => (keep.has(f(e)) ? f(e) : other);
+  };
+  const col = [top((e) => clientOf(e.source), "Other clients"), top(svcOf, "Other services"), top((e) => destOf(e.target), "Other destinations")];
+  // A name may appear in only one column, or the diagram would loop.
+  const seen = new Map<string, number>();
+  const name = (c: number, s: string) => {
+    const label = mermaidLabel(s).replace(/,/g, " ").trim() || "?";
+    let v = label;
+    for (let i = 1; seen.has(v) && seen.get(v) !== c; i++) v = `${label} (${["from", "service", "to"][c]}${i > 1 ? ` ${i}` : ""})`;
+    seen.set(v, c);
+    return v;
+  };
+  const links = new Map<string, number>();
+  for (const e of m.edges) {
+    const [a, b, c] = [name(0, col[0](e)), name(1, col[1](e)), name(2, col[2](e))];
+    links.set(`${a}\n${b}`, (links.get(`${a}\n${b}`) ?? 0) + e.bytes);
+    links.set(`${b}\n${c}`, (links.get(`${b}\n${c}`) ?? 0) + e.bytes);
+  }
+  const out = ["sankey-beta", ""];
+  for (const [k, v] of links) {
+    const [a, b] = k.split("\n");
+    out.push(`"${a}","${b}",${Math.max(1, Math.round(v / 1024))}`);
+  }
+  return out;
+}
+
 export function renderReport(a: Analysis, originalName: string, generatedAt: Date): string {
   const { ex, hosts, flows, findings, me } = a;
   const threats = findings.filter((f) => f.severity === "high" || f.severity === "medium");
   const worth = findings.filter((f) => f.severity === "low" || f.severity === "info");
   const ext = [...hosts.values()].filter((h) => h.scope === "public");
   const lan = [...hosts.values()].filter((h) => h.scope === "private" || h.scope === "link-local");
-  const flagged = new Set(threats.flatMap((f) => f.hosts));
+  const flagged = flaggedHosts(a);
   const count = (s: string) => findings.filter((f) => f.severity === s).length;
   const dur = ex.lastTime - ex.firstTime;
   const L: string[] = [];
@@ -248,41 +370,18 @@ export function renderReport(a: Analysis, originalName: string, generatedAt: Dat
 
   // ---------------------------------------------------------------- map
   L.push("## Host map", "");
-  L.push("Arrows point from the side that started the conversation. Red nodes appear in a threat finding. The map shows the busiest conversations only.", "");
-  const edges = flows.filter((e) => hosts.get(e.flow.server)!.scope !== "loopback").slice(0, MAX_MAP_EDGES);
-  const ids = new Map<string, string>();
-  const idFor = (ip: string) => {
-    if (!ids.has(ip)) ids.set(ip, mermaidId(ids.size));
-    return ids.get(ip)!;
-  };
-  edges.forEach((e) => {
-    idFor(e.flow.client);
-    idFor(e.flow.server);
-  });
-  const groups: Record<string, string[]> = { you: [], lan: [], internet: [], other: [] };
-  for (const ip of ids.keys()) {
-    const h = hosts.get(ip)!;
-    const g = ip === me ? "you" : h.scope === "private" || h.scope === "link-local" ? "lan" : h.scope === "public" ? "internet" : "other";
-    groups[g].push(ip);
+  L.push(
+    "Arrows point from the side that started the conversation. Each line is one pair of hosts, labelled with its services and the data it carried; thicker lines carried more. Red hosts and lines are part of a threat finding. The web view has an interactive version of this map with filters, a radial view, a matrix and host details.",
+    "",
+  );
+  const map = buildHostMap(a);
+  if (!map.edges.length) L.push("_Only loopback traffic: nothing to draw._");
+  else {
+    const drawn = mermaidMap(map);
+    L.push(drawn.note, "", "```mermaid", ...drawn.lines, "```", "");
+    L.push("**Where the data went**: from the hosts that started the conversations, through the service, to who runs the destination (sizes in KiB).", "");
+    L.push("```mermaid", ...mermaidSankey(map), "```");
   }
-  const node = (ip: string) => {
-    const h = hosts.get(ip)!;
-    const name = h.names.length || h.rdns ? h.label.replace(/ \(.*\)$/, "") : h.owner ? `${h.owner}` : ip;
-    return name === ip ? `    ${idFor(ip)}["${ip}"]` : `    ${idFor(ip)}["${mermaidLabel(name)}<br/>${ip}"]`;
-  };
-  L.push("```mermaid", "flowchart LR");
-  const titles: Record<string, string> = { you: "Your machine", lan: "Local network", internet: "Internet", other: "Multicast / broadcast" };
-  for (const g of ["you", "lan", "internet", "other"]) {
-    if (!groups[g].length) continue;
-    L.push(`  subgraph ${g}["${titles[g]}"]`);
-    groups[g].forEach((ip) => L.push(node(ip)));
-    L.push("  end");
-  }
-  for (const e of edges) L.push(`  ${idFor(e.flow.client)} -->|"${mermaidLabel(e.service)}"| ${idFor(e.flow.server)}`);
-  const red = [...ids.keys()].filter((ip) => flagged.has(ip)).map(idFor);
-  if (red.length) L.push("  classDef threat fill:#7f1d1d,stroke:#f87171,color:#fff", `  class ${red.join(",")} threat`);
-  L.push("```");
-  if (!edges.length) L.push("", "_Only loopback traffic: nothing to draw._");
   L.push(back);
 
   // ---------------------------------------------------------------- timeline

@@ -26,6 +26,7 @@ const SCHEMA = [
     capture_id INT NOT NULL,
     file_name VARCHAR(255) NOT NULL,
     markdown LONGTEXT NOT NULL,
+    host_map_json LONGTEXT NULL,
     high_count INT NOT NULL DEFAULT 0,
     medium_count INT NOT NULL DEFAULT 0,
     low_count INT NOT NULL DEFAULT 0,
@@ -120,6 +121,8 @@ export async function initDb(): Promise<void> {
       await pool.query("ALTER TABLE blocklist_entries MODIFY kind ENUM('ip','domain','url') NOT NULL");
       // Databases created before entry details (malware family, first seen) were kept.
       await pool.query("ALTER TABLE blocklist_entries ADD COLUMN IF NOT EXISTS info VARCHAR(255) NULL");
+      // Databases created before the interactive host map; older reports keep NULL until they are re-run.
+      await pool.query("ALTER TABLE reports ADD COLUMN IF NOT EXISTS host_map_json LONGTEXT NULL AFTER markdown");
       // Databases created when notes were capped at 500 characters.
       await pool.query("ALTER TABLE marks MODIFY note MEDIUMTEXT NULL");
       // Work interrupted by a restart is not resumed; mark it so the UI does not wait forever.

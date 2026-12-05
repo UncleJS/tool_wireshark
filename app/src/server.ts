@@ -15,6 +15,7 @@ import { analyse, STEPS, type Progress } from "./analyse.js";
 import { blocklistStatus, startBlocklistTimer } from "./blocklists.js";
 import { initDb, pool } from "./db.js";
 import { ABUSE_KEY, VT_KEY } from "./enrich.js";
+import { buildHostMap } from "./hostmap.js";
 import { renderReport } from "./report.js";
 import { isoUtc } from "./time.js";
 
@@ -66,6 +67,7 @@ async function runOne(id: number) {
     const a = await analyse(file, workDir, progress);
     await progress.step(STEPS, "Writing the report");
     const md = renderReport(a, cap.original_name, new Date());
+    const hostMap = JSON.stringify(buildHostMap(a));
     const reportName = `${id}-${safeName(cap.original_name).replace(/\.(pcapng|pcap|cap)$/i, "")}.md`;
     await fsp.writeFile(path.join(DIRS.reports, reportName), md);
     const c = (s: string) => a.findings.filter((f) => f.severity === s).length;
@@ -83,9 +85,9 @@ async function runOne(id: number) {
           f.evidence,
         ]);
       await conn.query(
-        `INSERT INTO reports (capture_id, file_name, markdown, high_count, medium_count, low_count, created_UTC) VALUES (?,?,?,?,?,?,UTC_TIMESTAMP())
-         ON DUPLICATE KEY UPDATE file_name=VALUES(file_name), markdown=VALUES(markdown), high_count=VALUES(high_count), medium_count=VALUES(medium_count), low_count=VALUES(low_count), created_UTC=VALUES(created_UTC)`,
-        [id, reportName, md, c("high"), c("medium"), c("low")],
+        `INSERT INTO reports (capture_id, file_name, markdown, host_map_json, high_count, medium_count, low_count, created_UTC) VALUES (?,?,?,?,?,?,?,UTC_TIMESTAMP())
+         ON DUPLICATE KEY UPDATE file_name=VALUES(file_name), markdown=VALUES(markdown), host_map_json=VALUES(host_map_json), high_count=VALUES(high_count), medium_count=VALUES(medium_count), low_count=VALUES(low_count), created_UTC=VALUES(created_UTC)`,
+        [id, reportName, md, hostMap, c("high"), c("medium"), c("low")],
       );
       await conn.query(
         "UPDATE captures SET status='done', stage=NULL, error=NULL, packet_count=?, first_packet_UTC=?, last_packet_UTC=?, finished_UTC=UTC_TIMESTAMP() WHERE id=?",
@@ -364,6 +366,17 @@ app.get(
   }),
 );
 
+// The host map as data for the interactive map; 404 for reports made before it was stored (re-run them).
+app.get(
+  "/api/captures/:id/hostmap",
+  wrap(async (req, res) => {
+    const [rows] = await pool.query("SELECT host_map_json FROM reports WHERE capture_id=?", [Number(req.params.id)]);
+    const r = (rows as any[])[0];
+    if (!r?.host_map_json) return res.status(404).json({ error: "No host map data for this report; re-run the analysis to get one." });
+    res.type("application/json").send(r.host_map_json);
+  }),
+);
+
 app.get(
   "/api/captures/:id/report.md",
   wrap(async (req, res) => {
@@ -561,6 +574,7 @@ app.delete(
 );
 
 app.use("/vendor/marked", express.static(path.join(appRoot, "node_modules/marked/lib")));
+app.use("/vendor/cytoscape", express.static(path.join(appRoot, "node_modules/cytoscape/dist")));
 app.use("/vendor/mermaid", express.static(path.join(appRoot, "node_modules/mermaid/dist")));
 app.use(express.static(path.join(appRoot, "public")));
 

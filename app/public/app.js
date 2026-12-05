@@ -2,6 +2,7 @@
 // Copyright (C) 2026 UncleJS
 import { marked } from "/vendor/marked/marked.esm.js";
 import mermaid from "/vendor/mermaid/mermaid.esm.min.mjs";
+import { forgetHostMap, mountHostMap, refreshHostMap, selectHost } from "./hostmap.js";
 
 const $ = (s) => document.querySelector(s);
 const pad = (n) => String(n).padStart(2, "0");
@@ -302,8 +303,8 @@ function buildTabs(el) {
     // Mermaid needs a visible element to measure, so diagrams render when their tab first opens.
     if (!rendered.has(id)) {
       rendered.add(id);
-      const nodes = panels.get(id).querySelectorAll(".mermaid");
-      if (nodes.length) try { await mermaid.run({ nodes }); } catch (err) { console.error(err); }
+      if (id === "host-map") await mountHostMap(panels.get(id), hostMapCtx(show));
+      else await runMermaid(panels.get(id).querySelectorAll(".mermaid"));
     }
   };
   bar.addEventListener("click", (e) => { const b = e.target.closest(".tab"); if (b) show(b.dataset.section); });
@@ -316,6 +317,50 @@ function buildTabs(el) {
     e.preventDefault();
   });
   return { show, panelOf: (node) => [...panels].find(([, p]) => p.contains(node))?.[0] };
+}
+
+async function runMermaid(nodes) {
+  if (nodes.length) try { await mermaid.run({ nodes }); } catch (err) { console.error(err); }
+}
+
+// ---------------------------------------------------------------- host map tab (hostmap.js)
+/** Section name of marks set from the host map; their line text is "Host map | IP | name | owner". */
+const HOST_MAP_SECTION = "Host map";
+const hostMapIp = (m) => m.host ?? m.line_text.split(" | ")[1];
+/** What the interactive host map needs from the report page. */
+function hostMapCtx(show) {
+  return {
+    captureId: currentReport.id,
+    api, escapeHtml, localTime, termTest, runMermaid,
+    hiddenKinds: () => hidden,
+    hostMark,
+    todoFor: (ip) => marks.find((m) => m.kind === "todo" && m.capture_id === currentReport.id && m.section === HOST_MAP_SECTION && hostMapIp(m) === ip),
+    /** Whitelist / blacklist the host, or add it to the to-do list; returns an error message or null. */
+    async mark(kind, n) {
+      const res = await api("/api/marks", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ kind, host: kind === "todo" ? null : n.ip, capture_id: currentReport.id, section: HOST_MAP_SECTION, line_text: [HOST_MAP_SECTION, n.ip, n.name, n.owner ?? ""].map((x) => x.replace(/\s*\|\s*/g, " / ")).join(" | ") }),
+      });
+      let err = null;
+      if (!res.ok) { err = `Could not save the mark (HTTP ${res.status})`; try { err = (await res.json()).error || err; } catch {} }
+      await loadMarks();
+      refreshMarks();
+      return err;
+    },
+    async unmark(id) { await removeMark(id); return null; },
+    /** Search the report's tables for these addresses and open the tab that lists them. */
+    async findInReport(q, all) {
+      const bar = $("#report .search-bar");
+      if (!bar) return;
+      bar.querySelector(`.sm[data-mode="${all ? "all" : "any"}"]`)?.click();
+      bar.querySelector(".sq").value = q;
+      setSearch(q);
+      applyFilter();
+      await show(all ? "conversations-explained" : "whos-who");
+      bar.scrollIntoView({ behavior: "smooth", block: "start" });
+    },
+  };
 }
 
 // ---------------------------------------------------------------- marks (whitelist, blacklist, to-do)
@@ -614,6 +659,7 @@ function applyFilter(el = $("#report")) {
     const shown = rows.filter((r) => !r.hidden).length;
     tab.textContent = `${tab.dataset.title} (${shown === rows.length ? rows.length : `${shown} of ${rows.length}`})`;
   }
+  refreshHostMap();
 }
 
 async function addMark(tr, kind, host) {
@@ -640,6 +686,7 @@ async function onMarkClick(e) {
   const b = e.target.closest(".mk");
   if (!b) return;
   const tr = b.closest("tr");
+  if (!tr) return; // the host map's own buttons (hostmap.js handles them)
   const kind = b.dataset.kind;
   const hosts = tr.dataset.hosts ? tr.dataset.hosts.split(" ") : [];
   // Several addresses on the line: White / Black open a chooser where each address is toggled on its own.
@@ -696,6 +743,11 @@ async function onPickClick(pb) {
 async function focusMark(id, tabs) {
   const m = marks.find((x) => x.id === id);
   if (!m) return;
+  if (m.section === HOST_MAP_SECTION) {
+    await tabs?.show("host-map");
+    selectHost(hostMapIp(m));
+    return;
+  }
   const tr = [...$("#report").querySelectorAll("tr[data-section]:not(.mark-copy)")].find((r) => r.dataset.section === m.section && (m.kind === "todo" ? r.dataset.text === m.line_text : r.dataset.hosts.split(" ").includes(m.host)))
     ?? [...$("#report").querySelectorAll("tr[data-section]:not(.mark-copy)")].find((r) => m.host && r.dataset.hosts.split(" ").includes(m.host));
   if (!tr) return;
@@ -711,6 +763,7 @@ async function showReport(id, fetchIt = true, markId = null) {
     const res = await api(`/api/captures/${id}/report`);
     if (!res.ok) { location.hash = ""; return; }
     currentReport = { id, ...(await res.json()) };
+    forgetHostMap(id); // a re-run may have replaced it
     currentTab = null; // a newly opened report starts on the first tab (Summary)
     setSearch(""); // and with no search
     await loadMarks();
