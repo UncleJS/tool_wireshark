@@ -25,6 +25,7 @@ Upload a Wireshark capture (`.pcap` / `.pcapng`) in your browser and get a plain
   - [Check that a key works](#check-that-a-key-works)
   - [Remove a key](#remove-a-key)
   - [How the abuse.ch lists are matched](#how-the-abusech-lists-are-matched)
+- [Reading a report](#reading-a-report)
 - [Deleting captures](#deleting-captures)
 - [Whitelist, blacklist and to-do](#whitelist-blacklist-and-to-do)
 - [Search](#search)
@@ -218,6 +219,16 @@ When the abuse.ch key is removed or rejected, the URLhaus and ThreatFox entries 
 
 [↑ Back to TOC](#table-of-contents)
 
+## Reading a report
+
+In the report list, **View** opens a finished capture's report and **.md** downloads it. **Re-run** (on finished and failed captures) analyses it again, as described below.
+
+- **Tabs**: each section of the report is a tab, shown as a filled button. **Summary** comes first and is open when a report opens. The other tabs show how many rows they hold, for example "Threats and red flags (3)"; Summary, Host map and How this report was made have no count. A link inside the report to another section opens that tab.
+- **⬇ Download .md** saves the report as Markdown. Its first lines are a plain-text count of high, medium and low findings and packets, and it carries a small style block so its tables span the full width in Markdown viewers that allow it. The web view ignores that block.
+- **↻ Re-run analysis** (or **Re-run** in the list) analyses the same capture again with the current rules, blocklists and lookups, for example after new blocklist entries or API keys. The page goes back to the report list, where the capture shows as queued, then being analysed. The old report stays readable until the new one replaces it, and marks are kept. A capture that is already queued or being analysed can't be re-run, and a re-run fails if the capture file has been deleted.
+
+[↑ Back to TOC](#table-of-contents)
+
 ## Deleting captures
 
 - Each capture in the list has a **Delete** button; click it, then click **Confirm** within 5 seconds. It removes the capture file, its report and its findings. A capture that is being analysed can't be deleted until it has finished.
@@ -325,6 +336,7 @@ Blocklists: abuse.ch Feodo Tracker, Spamhaus DROP and FireHOL level 1, plus abus
 | `GET /api/captures` | Captures with status, stage and finding counts. |
 | `GET /api/captures/:id/report` | Report as JSON (`markdown`, `file_name`, `original_name`). |
 | `GET /api/captures/:id/report.md` | Report as a Markdown download. |
+| `POST /api/captures/:id/rerun` | Queues the capture for analysis again; returns 202 `{ id }`. 409 if it is already queued or being analysed, 410 if the capture file is gone. |
 | `GET /api/captures/:id/packets?q=…&mode=any\|all` | Searches the capture file's packets for the space-separated terms (IP addresses match source or destination; words match packet bytes, protocol or summary, case ignored). Returns `{ packets: [{ no, time_UTC, src, dst, proto, len, info }], more, timed_out, limit }`; at most 1,000 packets, 2-minute limit. 410 if the file is gone. |
 | `DELETE /api/captures/:id` | Deletes the capture, its report and findings (409 while it is being analysed). Its marks are kept. |
 | `GET /api/marks` | All whitelist, blacklist and to-do marks, with `report_exists` for whether the marked report is still there. |
