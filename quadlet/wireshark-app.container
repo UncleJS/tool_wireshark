@@ -1,0 +1,37 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
+# Web UI and JSON API on port 10350 inside the pod. API keys of value "none" mean "no key".
+[Unit]
+Description=tool_wireshark: web app
+Wants=wireshark-db.service wireshark-suricata.service
+After=wireshark-db.service wireshark-suricata.service
+
+[Container]
+ContainerName=wireshark-app
+Image=localhost/wireshark-app:latest
+Pull=never
+Pod=wireshark.pod
+Label=app=wireshark
+Timezone=local
+Volume=wireshark-data.volume:/data
+Environment=PORT=10350
+Environment=DATA_DIR=/data
+Environment=DB_HOST=127.0.0.1
+Environment=DB_PORT=3306
+Environment=DB_NAME=wireshark
+Environment=DB_USER=wireshark
+Environment=SURICATA_URL=http://127.0.0.1:10351
+Secret=wireshark-db-password,type=env,target=DB_PASSWORD
+Secret=wireshark-vt-key,type=env,target=VT_API_KEY
+Secret=wireshark-abuseipdb-key,type=env,target=ABUSEIPDB_API_KEY
+Secret=wireshark-abusech-key,type=env,target=ABUSECH_AUTH_KEY
+Secret=wireshark-app-password,type=env,target=APP_PASSWORD
+# Delete captures and reports older than this many days; 0 = never (default).
+Environment=RETENTION_DAYS=0
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,62 @@
+<!DOCTYPE html>
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
+<!-- Copyright (C) 2026 UncleJS -->
+<html lang="en" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Capture Analyser</title>
+  <script>
+    try { const t = localStorage.getItem("theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch (e) {}
+  </script>
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header>
+    <a href="#" class="brand" id="home">📡 Capture Analyser</a>
+    <span class="tag">Who talks to what, why, and what looks harmful</span>
+    <button id="theme" class="btn" type="button" title="Toggle light / dark">◐ Theme</button>
+    <button id="logout" class="btn" type="button" hidden>Log out</button>
+  </header>
+
+  <main>
+    <section id="login-view" hidden>
+      <form id="login-form" class="login">
+        <h2>Log in</h2>
+        <label for="password">Password</label>
+        <input id="password" type="password" autocomplete="current-password" required>
+        <button class="btn btn-primary" type="submit">Log in</button>
+        <p id="login-error" class="error" hidden></p>
+      </form>
+    </section>
+
+    <section id="list-view" hidden>
+      <div id="drop" class="drop">
+        <p><strong>Drop a Wireshark capture here</strong> (.pcap / .pcapng)</p>
+        <p>or <label class="btn btn-primary">choose a file<input id="file" type="file" accept=".pcap,.pcapng,.cap" hidden></label></p>
+        <div id="upload-progress" hidden><progress id="bar" max="100" value="0"></progress> <span id="upload-text"></span></div>
+        <p id="upload-error" class="error" hidden></p>
+      </div>
+
+      <div id="status" class="status"></div>
+
+      <h2>Reports</h2>
+      <table id="captures">
+        <thead><tr><th>#</th><th>Capture</th><th>Uploaded</th><th>Packets</th><th>Findings</th><th>Status</th><th></th></tr></thead>
+        <tbody></tbody>
+      </table>
+    </section>
+
+    <section id="report-view" hidden>
+      <div class="report-actions">
+        <button class="btn" id="back" type="button">← All reports</button>
+        <a class="btn btn-primary" id="download" href="#">⬇ Download .md</a>
+      </div>
+      <article id="report" class="markdown"></article>
+    </section>
+  </main>
+
+  <footer>© 2026 UncleJS — Licensed under <a href="https://www.gnu.org/licenses/agpl-3.0.txt">AGPL-3.0-or-later</a></footer>
+  <script type="module" src="app.js"></script>
+</body>
+</html>

@@ -1,0 +1,25 @@
+{
+  "name": "tool-wireshark",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Upload a Wireshark capture, get a plain-English report of who talks to whom, why, and what looks harmful.",
+  "license": "AGPL-3.0-or-later",
+  "type": "module",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "start": "node dist/server.js"
+  },
+  "dependencies": {
+    "express": "^5.1.0",
+    "marked": "^16.0.0",
+    "mermaid": "^11.6.0",
+    "multer": "^2.0.0",
+    "mysql2": "^3.14.0"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.0",
+    "@types/multer": "^2.0.0",
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.0"
+  }
+}

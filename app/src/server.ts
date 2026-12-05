@@ -1,0 +1,363 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
+// Copyright (C) 2026 UncleJS
+// HTTP server: upload captures, queue analyses, serve reports and the web UI.
+
+import crypto from "node:crypto";
+import fs from "node:fs";
+import fsp from "node:fs/promises";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import express, { type NextFunction, type Request, type Response } from "express";
+import multer from "multer";
+import { analyse } from "./analyse.js";
+import { blocklistStatus, startBlocklistTimer } from "./blocklists.js";
+import { initDb, pool } from "./db.js";
+import { ABUSE_KEY, VT_KEY } from "./enrich.js";
+import { renderReport } from "./report.js";
+import { isoUtc } from "./time.js";
+
+const PORT = Number(process.env.PORT || 10350);
+const DATA = process.env.DATA_DIR || "/data";
+const MAX_UPLOAD = Number(process.env.MAX_UPLOAD_MB || 2048) * 1024 * 1024;
+const RETENTION_DAYS = Math.max(0, Number(process.env.RETENTION_DAYS || 0) || 0);
+const APP_PASSWORD = process.env.APP_PASSWORD ?? "";
+const DIRS = { incoming: path.join(DATA, "incoming"), captures: path.join(DATA, "captures"), reports: path.join(DATA, "reports"), work: path.join(DATA, "work") };
+const here = path.dirname(fileURLToPath(import.meta.url));
+const appRoot = path.resolve(here, "..");
+
+const log = (msg: string) => console.log(`${isoUtc(new Date())} ${msg}`);
+const safeName = (n: string) => n.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "").slice(0, 120) || "capture";
+const iso = (d: Date | null) => (d ? isoUtc(new Date(d)) : null);
+
+// ---------------------------------------------------------------- queue (one analysis at a time)
+
+const queue: number[] = [];
+let busy = false;
+let current: number | null = null;
+
+async function setStage(id: number, stage: string) {
+  log(`capture ${id}: ${stage}`);
+  await pool.query("UPDATE captures SET stage=? WHERE id=?", [stage.slice(0, 120), id]);
+}
+
+async function runOne(id: number) {
+  const [rows] = await pool.query("SELECT * FROM captures WHERE id=?", [id]);
+  const cap = (rows as any[])[0];
+  if (!cap) return;
+  await pool.query("UPDATE captures SET status='processing', started_UTC=UTC_TIMESTAMP() WHERE id=?", [id]);
+  const file = path.join(DIRS.captures, cap.stored_name);
+  const workDir = path.join(DIRS.work, String(id));
+  try {
+    await fsp.mkdir(workDir, { recursive: true });
+    const a = await analyse(file, workDir, (s) => setStage(id, s));
+    await setStage(id, "Writing report");
+    const md = renderReport(a, cap.original_name, new Date());
+    const reportName = `${id}-${safeName(cap.original_name).replace(/\.(pcapng|pcap|cap)$/i, "")}.md`;
+    await fsp.writeFile(path.join(DIRS.reports, reportName), md);
+    const c = (s: string) => a.findings.filter((f) => f.severity === s).length;
+    const conn = await pool.getConnection();
+    try {
+      await conn.beginTransaction();
+      await conn.query("DELETE FROM findings WHERE capture_id=?", [id]);
+      for (const f of a.findings)
+        await conn.query("INSERT INTO findings (capture_id, severity, source, title, detail, evidence, created_UTC) VALUES (?,?,?,?,?,?,UTC_TIMESTAMP())", [
+          id,
+          f.severity,
+          f.source,
+          f.title.slice(0, 255),
+          f.detail,
+          f.evidence,
+        ]);
+      await conn.query(
+        `INSERT INTO reports (capture_id, file_name, markdown, high_count, medium_count, low_count, created_UTC) VALUES (?,?,?,?,?,?,UTC_TIMESTAMP())
+         ON DUPLICATE KEY UPDATE file_name=VALUES(file_name), markdown=VALUES(markdown), high_count=VALUES(high_count), medium_count=VALUES(medium_count), low_count=VALUES(low_count), created_UTC=VALUES(created_UTC)`,
+        [id, reportName, md, c("high"), c("medium"), c("low")],
+      );
+      await conn.query(
+        "UPDATE captures SET status='done', stage=NULL, error=NULL, packet_count=?, first_packet_UTC=?, last_packet_UTC=?, finished_UTC=UTC_TIMESTAMP() WHERE id=?",
+        [a.ex.packetCount, new Date(a.ex.firstTime * 1000), new Date(a.ex.lastTime * 1000), id],
+      );
+      await conn.commit();
+    } catch (err) {
+      await conn.rollback();
+      throw err;
+    } finally {
+      conn.release();
+    }
+    log(`capture ${id}: done (${a.findings.length} findings)`);
+  } catch (err) {
+    log(`capture ${id}: failed: ${(err as Error).stack ?? err}`);
+    await pool.query("UPDATE captures SET status='failed', stage=NULL, error=?, finished_UTC=UTC_TIMESTAMP() WHERE id=?", [(err as Error).message.slice(0, 2000), id]);
+  } finally {
+    await fsp.rm(workDir, { recursive: true, force: true });
+  }
+}
+
+async function pump() {
+  if (busy) return;
+  busy = true;
+  try {
+    while (queue.length) {
+      const id = queue.shift()!;
+      current = id;
+      try {
+        await runOne(id);
+      } catch (err) {
+        // runOne records failures itself; this only fires if the DB is unreachable too.
+        log(`capture ${id}: could not finish or record the result: ${(err as Error).stack ?? err}`);
+      } finally {
+        current = null;
+      }
+    }
+  } finally {
+    busy = false;
+  }
+}
+
+// ---------------------------------------------------------------- delete and retention
+
+/** Remove a capture, its report file and its DB rows (reports and findings cascade). False if it is being analysed. */
+async function deleteCapture(id: number): Promise<boolean> {
+  if (current === id) return false;
+  const qi = queue.indexOf(id);
+  if (qi >= 0) queue.splice(qi, 1);
+  const [rows] = await pool.query("SELECT c.stored_name, r.file_name FROM captures c LEFT JOIN reports r ON r.capture_id=c.id WHERE c.id=?", [id]);
+  const r = (rows as any[])[0];
+  if (!r) return true;
+  if (r.stored_name) await fsp.rm(path.join(DIRS.captures, path.basename(r.stored_name)), { force: true });
+  if (r.file_name) await fsp.rm(path.join(DIRS.reports, path.basename(r.file_name)), { force: true });
+  await pool.query("DELETE FROM captures WHERE id=?", [id]);
+  log(`capture ${id}: deleted`);
+  return true;
+}
+
+async function applyRetention() {
+  if (!RETENTION_DAYS) return;
+  const [rows] = await pool.query("SELECT id FROM captures WHERE uploaded_UTC < UTC_TIMESTAMP() - INTERVAL ? DAY AND status IN ('done','failed')", [RETENTION_DAYS]);
+  for (const r of rows as any[]) await deleteCapture(r.id);
+  if ((rows as any[]).length) log(`retention: removed ${(rows as any[]).length} capture(s) older than ${RETENTION_DAYS} days`);
+}
+
+// ---------------------------------------------------------------- login (one shared password, session cookie)
+
+const sessions = new Set<string>();
+const sha = (s: string) => crypto.createHash("sha256").update(s).digest();
+const failures = new Map<string, { count: number; first: number }>();
+const FAIL_LIMIT = 10;
+const FAIL_WINDOW_MS = 15 * 60 * 1000;
+
+function sessionOf(req: Request): string | null {
+  for (const part of (req.headers.cookie ?? "").split(";")) {
+    const [k, v] = part.trim().split("=");
+    if (k === "session" && v && sessions.has(v)) return v;
+  }
+  return null;
+}
+
+/** Block state-changing requests sent from other websites (cross-site request forgery). */
+function sameOrigin(req: Request, res: Response, next: NextFunction) {
+  if (req.method === "GET" || req.method === "HEAD") return next();
+  const site = req.headers["sec-fetch-site"];
+  if (site && site !== "same-origin" && site !== "none") return res.status(403).json({ error: "Cross-site request refused." });
+  const origin = req.headers.origin;
+  if (origin && origin !== "null") {
+    try {
+      if (new URL(origin).host === req.headers.host) return next();
+    } catch {
+      /* malformed */
+    }
+    return res.status(403).json({ error: "Cross-site request refused." });
+  }
+  if (origin === "null") return res.status(403).json({ error: "Cross-site request refused." });
+  next();
+}
+
+// ---------------------------------------------------------------- app
+
+const app = express();
+app.disable("x-powered-by");
+app.use(sameOrigin);
+const upload = multer({ dest: DIRS.incoming, limits: { fileSize: MAX_UPLOAD, files: 1 } });
+
+const wrap = (fn: (req: Request, res: Response) => Promise<unknown>) => (req: Request, res: Response, next: NextFunction) => fn(req, res).catch(next);
+
+app.get("/api/health", (_req, res) => {
+  res.json({ ok: true, time_UTC: isoUtc(new Date()) });
+});
+
+app.post("/api/login", express.json({ limit: "4kb" }), (req, res) => {
+  const ip = req.socket.remoteAddress ?? "?";
+  const f = failures.get(ip);
+  if (f && Date.now() - f.first > FAIL_WINDOW_MS) failures.delete(ip);
+  if ((failures.get(ip)?.count ?? 0) >= FAIL_LIMIT) return res.status(429).json({ error: "Too many wrong passwords. Try again in 15 minutes." });
+  const given = typeof req.body?.password === "string" ? req.body.password : "";
+  if (!crypto.timingSafeEqual(sha(given), sha(APP_PASSWORD))) {
+    const cur = failures.get(ip) ?? { count: 0, first: Date.now() };
+    cur.count++;
+    failures.set(ip, cur);
+    log(`login failed from ${ip}`);
+    return res.status(401).json({ error: "Wrong password." });
+  }
+  failures.delete(ip);
+  const token = crypto.randomBytes(32).toString("hex");
+  sessions.add(token);
+  // No Max-Age/Expires: the cookie ends when the browser closes.
+  res.setHeader("Set-Cookie", `session=${token}; Path=/; HttpOnly; SameSite=Strict`);
+  res.json({ ok: true });
+});
+
+app.post("/api/logout", (req, res) => {
+  const s = sessionOf(req);
+  if (s) sessions.delete(s);
+  res.setHeader("Set-Cookie", "session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+  res.json({ ok: true });
+});
+
+// Everything under /api except health and login needs a session.
+app.use("/api", (req, res, next) => {
+  if (sessionOf(req)) return next();
+  res.status(401).json({ error: "Login required." });
+});
+
+app.get(
+  "/api/status",
+  wrap(async (_req, res) => {
+    const lists = await blocklistStatus();
+    let suricata: unknown = { ok: false };
+    try {
+      suricata = await (await fetch(`${process.env.SURICATA_URL || "http://127.0.0.1:10351"}/health`, { signal: AbortSignal.timeout(3000) })).json();
+    } catch {
+      /* down */
+    }
+    res.json({
+      virustotal: Boolean(VT_KEY),
+      abuseipdb: Boolean(ABUSE_KEY),
+      retention_days: RETENTION_DAYS,
+      suricata,
+      blocklists: lists.map((l) => ({ ...l, fetched_UTC: iso(l.fetched_UTC) })),
+      queue: queue.length + (busy ? 1 : 0),
+    });
+  }),
+);
+
+const MAGIC = [
+  Buffer.from([0x0a, 0x0d, 0x0d, 0x0a]), // pcapng
+  Buffer.from([0xd4, 0xc3, 0xb2, 0xa1]), // pcap LE
+  Buffer.from([0xa1, 0xb2, 0xc3, 0xd4]), // pcap BE
+  Buffer.from([0x4d, 0x3c, 0xb2, 0xa1]), // pcap ns LE
+  Buffer.from([0xa1, 0xb2, 0x3c, 0x4d]), // pcap ns BE
+];
+
+app.post(
+  "/api/captures",
+  upload.single("file"),
+  wrap(async (req, res) => {
+    const f = req.file;
+    if (!f) return res.status(400).json({ error: "No file uploaded (form field 'file')." });
+    const head = Buffer.alloc(4);
+    const fh = await fsp.open(f.path, "r");
+    await fh.read(head, 0, 4, 0);
+    await fh.close();
+    if (!MAGIC.some((m) => m.equals(head))) {
+      await fsp.rm(f.path, { force: true });
+      return res.status(400).json({ error: "That doesn't look like a pcap or pcapng capture file." });
+    }
+    const hash = crypto.createHash("sha256");
+    await new Promise<void>((resolve, reject) => fs.createReadStream(f.path).on("data", (d) => hash.update(d)).on("end", resolve).on("error", reject));
+    const original = path.basename(f.originalname || "capture.pcapng").slice(0, 255);
+    const [ins] = await pool.query("INSERT INTO captures (original_name, stored_name, size_bytes, sha256, status, uploaded_UTC) VALUES (?, '', ?, ?, 'queued', UTC_TIMESTAMP())", [
+      original,
+      f.size,
+      hash.digest("hex"),
+    ]);
+    const id = (ins as any).insertId as number;
+    const stored = `${id}-${safeName(original)}`;
+    await fsp.rename(f.path, path.join(DIRS.captures, stored));
+    await pool.query("UPDATE captures SET stored_name=? WHERE id=?", [stored, id]);
+    queue.push(id);
+    void pump();
+    log(`capture ${id}: uploaded ${original} (${f.size} bytes)`);
+    res.status(201).json({ id });
+  }),
+);
+
+app.get(
+  "/api/captures",
+  wrap(async (_req, res) => {
+    const [rows] = await pool.query(
+      `SELECT c.id, c.original_name, c.size_bytes, c.status, c.stage, c.error, c.packet_count, c.first_packet_UTC, c.last_packet_UTC, c.uploaded_UTC, c.finished_UTC,
+              r.high_count, r.medium_count, r.low_count
+       FROM captures c LEFT JOIN reports r ON r.capture_id=c.id ORDER BY c.id DESC LIMIT 500`,
+    );
+    res.json(
+      (rows as any[]).map((r) => ({
+        ...r,
+        first_packet_UTC: iso(r.first_packet_UTC),
+        last_packet_UTC: iso(r.last_packet_UTC),
+        uploaded_UTC: iso(r.uploaded_UTC),
+        finished_UTC: iso(r.finished_UTC),
+        queue_position: queue.indexOf(r.id) >= 0 ? queue.indexOf(r.id) + 1 : null,
+      })),
+    );
+  }),
+);
+
+app.get(
+  "/api/captures/:id/report",
+  wrap(async (req, res) => {
+    const [rows] = await pool.query("SELECT r.markdown, r.file_name, c.original_name FROM reports r JOIN captures c ON c.id=r.capture_id WHERE r.capture_id=?", [Number(req.params.id)]);
+    const r = (rows as any[])[0];
+    if (!r) return res.status(404).json({ error: "No report for this capture yet." });
+    res.json({ markdown: r.markdown, file_name: r.file_name, original_name: r.original_name });
+  }),
+);
+
+app.get(
+  "/api/captures/:id/report.md",
+  wrap(async (req, res) => {
+    const [rows] = await pool.query("SELECT markdown, file_name FROM reports WHERE capture_id=?", [Number(req.params.id)]);
+    const r = (rows as any[])[0];
+    if (!r) return res.status(404).send("No report for this capture yet.");
+    res.setHeader("Content-Type", "text/markdown; charset=utf-8");
+    res.setHeader("Content-Disposition", `attachment; filename="${r.file_name}"`);
+    res.send(r.markdown);
+  }),
+);
+
+app.delete(
+  "/api/captures/:id",
+  wrap(async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: "Bad id." });
+    if (!(await deleteCapture(id))) return res.status(409).json({ error: "This capture is being analysed right now; delete it when it has finished." });
+    res.json({ ok: true });
+  }),
+);
+
+app.use("/vendor/marked", express.static(path.join(appRoot, "node_modules/marked/lib")));
+app.use("/vendor/mermaid", express.static(path.join(appRoot, "node_modules/mermaid/dist")));
+app.use(express.static(path.join(appRoot, "public")));
+
+app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
+  if (err?.code === "LIMIT_FILE_SIZE") return res.status(413).json({ error: `File is larger than ${MAX_UPLOAD / 1048576} MiB.` });
+  log(`error: ${err?.stack ?? err}`);
+  res.status(500).json({ error: err?.message ?? "Internal error" });
+});
+
+async function main() {
+  for (const d of Object.values(DIRS)) await fsp.mkdir(d, { recursive: true });
+  // Leftover partial uploads from a crash.
+  for (const f of await fsp.readdir(DIRS.incoming)) await fsp.rm(path.join(DIRS.incoming, f), { force: true });
+  if (!APP_PASSWORD || APP_PASSWORD === "none") throw new Error("APP_PASSWORD is not set; run scripts/install.sh to create the login password.");
+  await initDb();
+  startBlocklistTimer();
+  const retention = () => applyRetention().catch((e) => log(`retention failed: ${e.message}`));
+  void retention();
+  setInterval(retention, 3600 * 1000).unref();
+  app.listen(PORT, "0.0.0.0", () => log(`listening on :${PORT}`));
+}
+
+main().catch((err) => {
+  console.error(err);
+  process.exit(1);
+});

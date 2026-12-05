@@ -1,0 +1,197 @@
+# tool_wireshark: Capture Analyser
+
+[![License: AGPL v3](https://img.shields.io/badge/License-AGPL_v3-blue.svg)](LICENSE)
+[![TypeScript](https://img.shields.io/badge/TypeScript-Node_24-3178c6.svg)](app/package.json)
+[![Podman](https://img.shields.io/badge/Podman-rootless_%2B_Quadlet-892ca0.svg)](quadlet/)
+[![MariaDB](https://img.shields.io/badge/MariaDB-12.3_LTS-003545.svg)](quadlet/wireshark-db.container)
+[![Suricata](https://img.shields.io/badge/Suricata-ET_Open-ef3b24.svg)](suricata/Containerfile)
+
+Upload a Wireshark capture (`.pcap` / `.pcapng`) in your browser and get a plain-language report back: which devices talked to what, why, and anything that looks harmful. The analysis is rules-based and uses no AI.
+
+## Table of Contents
+
+- [What the report contains](#what-the-report-contains)
+- [How it works](#how-it-works)
+- [Requirements](#requirements)
+- [Install and run](#install-and-run)
+- [Login and access](#login-and-access)
+- [API keys](#api-keys)
+- [Deleting captures](#deleting-captures)
+- [Lifecycle scripts](#lifecycle-scripts)
+- [Settings](#settings)
+- [Data and privacy](#data-and-privacy)
+- [HTTP API](#http-api)
+- [License](#license)
+
+## What the report contains
+
+- **Summary**: time span, packet count, your machine, and a short list of what stood out.
+- **Threats and red flags** (high and medium): blocklist hits, Suricata IDS alerts, VirusTotal/AbuseIPDB verdicts, and built-in rules.
+- **Who's who**: every host, with its role, the names seen for it, owner (RDAP), country, reputation and amount of data.
+- **Contacted without a DNS lookup**: internet addresses used directly, with both the *located* country (IP geolocation) and the *registered* country (RDAP).
+- **Conversations explained**: who started talking to whom, on which service, and a plain-English "why".
+- **Host map**: a Mermaid diagram of the busiest conversations; hosts involved in threats are drawn in red.
+- **Timeline**: first contact with each host, new DNS names, and findings.
+- **Things worth a look**: low-risk and informational findings.
+- **How this report was made**: which sources were used, and what was skipped.
+
+Built-in rules look for plaintext logins (FTP, Telnet, POP3, IMAP, SMTP, HTTP Basic), unencrypted web traffic, port scans and sweeps, regular "check-in" (beaconing) patterns, DNS tunnelling and random-looking names, many failed DNS lookups, ports often used by malware, failed and reset connections, and large uploads.
+
+[↑ Back to TOC](#table-of-contents)
+
+## How it works
+
+```mermaid
+flowchart LR
+  U[Browser] -->|upload pcap| APP[wireshark-app<br/>Node/TS + tshark]
+  APP -->|scan request| SUR[wireshark-suricata<br/>ET Open rules]
+  APP --> DB[(wireshark-db<br/>MariaDB 12.3)]
+  APP --> VOL[(wireshark-data volume<br/>captures + reports)]
+  SUR --> VOL
+  APP -->|RDAP, rDNS, geolocation,<br/>blocklists, VirusTotal, AbuseIPDB| NET((Internet))
+```
+
+```mermaid
+sequenceDiagram
+  participant B as Browser
+  participant A as App
+  participant S as Suricata
+  participant I as Internet lookups
+  B->>A: upload capture
+  A->>A: tshark extract (flows, DNS, SNI, HTTP, credentials)
+  A->>I: RDAP owners, reverse DNS, geolocation
+  A->>A: match blocklists
+  A->>S: scan capture
+  S-->>A: alerts
+  A->>A: built-in rules
+  A->>I: AbuseIPDB / VirusTotal (if keys set)
+  A-->>B: Markdown report (view + download)
+```
+
+All three containers run in one rootless Podman pod (`wireshark`), managed by Quadlet units in [`quadlet/`](quadlet/). Only the web port is published. MariaDB (3306) and the Suricata scan service (10351) are reachable only inside the pod. Captures are analysed one at a time, in upload order.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Requirements
+
+- Rootless Podman with Quadlet support (Podman 4.4 or later).
+- A systemd user session (`systemctl --user`).
+- Internet access for the lookups, blocklists and Suricata rule updates.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Install and run
+
+```bash
+scripts/install.sh   # secrets, images, Quadlet units
+scripts/start.sh     # starts the pod and prints the URLs
+```
+
+The first `install.sh` prints the web login password once. Then open `http://<this-host>:10350` from any machine on the LAN, log in, and drop a capture onto the page. Reports can be viewed in the browser or downloaded as `.md`.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Login and access
+
+- One shared password, stored as the Podman secret `wireshark-app-password`. If `APP_PASSWORD` isn't given, `install.sh` generates a random one and prints it once.
+- Set your own, or change it: `APP_PASSWORD=... scripts/install.sh`, then `scripts/restart.sh`.
+- A login lasts until the browser is closed. Restarting the app also ends all logins.
+- After 10 wrong passwords from one address, logins from it are refused for 15 minutes.
+- Uploads, deletes and logins sent from other websites are refused (checked with the `Sec-Fetch-Site` and `Origin` headers), so a page you visit can't use your browser to push files to the app.
+
+[↑ Back to TOC](#table-of-contents)
+
+## API keys
+
+VirusTotal, AbuseIPDB and abuse.ch are optional. Without keys those checks are skipped, and the report says so.
+
+```bash
+VT_API_KEY=your-vt-key ABUSEIPDB_API_KEY=your-abuseipdb-key ABUSECH_AUTH_KEY=your-abusech-key scripts/install.sh
+scripts/restart.sh
+```
+
+- The abuse.ch Auth-Key (free, from [auth.abuse.ch](https://auth.abuse.ch/)) enables the URLhaus (recent malware URLs) and ThreatFox (malware IPs and domains) blocklists.
+- The keys are stored as Podman secrets (`wireshark-vt-key`, `wireshark-abuseipdb-key`, `wireshark-abusech-key`), never in files.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Deleting captures
+
+- Each capture in the list has a **Delete** button; click it, then click **Confirm** within 5 seconds. It removes the capture file, its report and its findings. A capture that is being analysed can't be deleted until it has finished.
+- Automatic deletion is off by default. Set `RETENTION_DAYS` (see [Settings](#settings)) to remove finished captures older than that many days; the check runs at start-up and every hour.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Lifecycle scripts
+
+All scripts are in [`scripts/`](scripts/), work from any directory, and support `-h` / `--help`. Shared names live in [`scripts/common.sh`](scripts/common.sh).
+
+| Script | Does |
+|---|---|
+| `install.sh` | Checks rootless Podman and the systemd user session, creates the Podman secrets, builds the images, and copies the Quadlet units to `~/.config/containers/systemd/`. Stops with an explanation if the database volume was kept but its password secret is gone (see below). |
+| `build.sh [app\|suricata]` | Builds or rebuilds the images (`localhost/wireshark-app`, `localhost/wireshark-suricata`). |
+| `start.sh` | Starts the pod, waits for `/api/health`, and prints the URLs. |
+| `stop.sh` | Stops the app, Suricata, the database and the pod. |
+| `restart.sh` | `stop.sh`, then `start.sh`. |
+| `uninstall.sh [--purge] [--remove-quadlets]` | Removes the pod, containers, images and secrets. `--purge` also deletes the volumes (all captures, reports and the database). `--remove-quadlets` also removes the units. With both flags nothing from this repo is left behind; the script checks this and exits non-zero if something remains. |
+
+`uninstall.sh` without `--purge` keeps the database volume but removes the secrets, including the database password, so the old database can't be opened by a new install. `install.sh` detects this and stops. Either start fresh with `scripts/uninstall.sh --purge`, or recreate `wireshark-db-password` and `wireshark-db-root-password` with the old values before running `install.sh` again.
+
+Images are built by `build.sh` (the units use `Image=` with `Pull=never`), not by Quadlet `.build` units.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Settings
+
+Environment variables of the app container (set in [`quadlet/wireshark-app.container`](quadlet/wireshark-app.container)):
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `MAX_UPLOAD_MB` | `2048` | Largest capture accepted. |
+| `VT_MAX_LOOKUPS` | `20` | VirusTotal lookups per capture (free tier: 4 per minute). |
+| `VT_SPACING_MS` | `15500` | Pause between VirusTotal lookups. |
+| `BLOCKLIST_REFRESH_HOURS` | `24` | How often the blocklists are downloaded again. |
+| `RETENTION_DAYS` | `0` | Delete finished captures and their reports this many days after upload. `0` = never. |
+| `TZ` | host time zone | Time zone used for times in the report. |
+
+Blocklists: abuse.ch Feodo Tracker, Spamhaus DROP and FireHOL level 1, plus abuse.ch URLhaus and ThreatFox when an abuse.ch Auth-Key is set (see [API keys](#api-keys)). The status line in the UI and each report show which lists were used.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Data and privacy
+
+- Captures, reports and the database stay in the named volumes `wireshark-data` and `wireshark-db`.
+- Internet addresses from a capture are sent to rdap.org (owners), your DNS resolver (reverse DNS) and ip-api.com (location of addresses used without DNS). ip-api.com's free tier is HTTP only, so those lookups are not encrypted.
+- With keys set, addresses and domains are also sent to VirusTotal and AbuseIPDB.
+- The capture file itself never leaves the pod.
+- All times are stored in UTC (`*_UTC` columns) and shown as `yyyy-MM-dd HH:mm:ss` in local time.
+
+[↑ Back to TOC](#table-of-contents)
+
+## HTTP API
+
+| Method and path | Returns |
+|---|---|
+| `GET /api/health` | `{ ok, time_UTC }` (no login needed) |
+| `POST /api/login` | JSON `{ password }`; sets the session cookie. |
+| `POST /api/logout` | Ends the session. |
+| `GET /api/status` | API key presence, Suricata rule status, blocklist status, queue length. |
+| `POST /api/captures` | Upload (multipart field `file`); returns `{ id }`. |
+| `GET /api/captures` | Captures with status, stage and finding counts. |
+| `GET /api/captures/:id/report` | Report as JSON (`markdown`, `file_name`, `original_name`). |
+| `GET /api/captures/:id/report.md` | Report as a Markdown download. |
+| `DELETE /api/captures/:id` | Deletes the capture, its report and findings (409 while it is being analysed). |
+
+All endpoints except health and login need the session cookie.
+
+[↑ Back to TOC](#table-of-contents)
+
+## License
+
+Copyright (C) 2026 UncleJS. This program is free software: you can redistribute it and/or modify it under the terms of the GNU Affero General Public License as published by the Free Software Foundation, either version 3 of the License, or (at your option) any later version. See [LICENSE](LICENSE).
+
+[↑ Back to TOC](#table-of-contents)
+
+---
+
+© 2026 UncleJS — Licensed under [AGPL-3.0-or-later](https://www.gnu.org/licenses/agpl-3.0.txt)

@@ -1,0 +1,10 @@
+# Captures are never committed
+*.pcap
+*.pcapng
+*.cap
+/capture
+/capture[0-9]*
+
+node_modules/
+app/dist/
+.env

@@ -1,0 +1,22 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
+# Suricata scan API on 127.0.0.1:10351 inside the pod (not published).
+[Unit]
+Description=tool_wireshark: Suricata scanner
+
+[Container]
+ContainerName=wireshark-suricata
+Image=localhost/wireshark-suricata:latest
+Pull=never
+Pod=wireshark.pod
+Label=app=wireshark
+Timezone=local
+Volume=wireshark-data.volume:/data
+Environment=SCAN_PORT=10351
+
+[Service]
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=default.target

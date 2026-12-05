@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
+[Unit]
+Description=tool_wireshark: db volume
+
+[Volume]
+VolumeName=wireshark-db
+Label=app=wireshark

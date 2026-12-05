@@ -1,0 +1,26 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
+# Suricata IDS with the Emerging Threats Open ruleset. A small HTTP service (scan_server.py)
+# runs Suricata over a capture file on request and returns its alerts. Rules are fetched at
+# build time and refreshed at start and every 24 hours.
+FROM docker.io/library/debian:trixie-slim
+LABEL app=wireshark
+
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
+      suricata suricata-update python3 ca-certificates \
+ && rm -rf /var/lib/apt/lists/*
+
+# Same uid as the app container, so both can use the shared /data volume.
+RUN groupadd -g 10001 analyser && useradd -u 10001 -g 10001 -M -s /usr/sbin/nologin analyser \
+ && mkdir -p /data /var/lib/suricata/rules /var/lib/suricata/update /var/log/suricata /run/suricata \
+ && chown -R 10001:10001 /data /var/lib/suricata /var/log/suricata /run/suricata /etc/suricata
+
+USER 10001
+# First rules download; a failure here is not fatal, the service retries at start.
+RUN suricata-update --no-test --no-reload || echo "suricata-update failed at build; will retry at start"
+
+COPY --chown=10001:10001 scan_server.py /opt/scan/scan_server.py
+ENV SCAN_PORT=10351
+EXPOSE 10351
+CMD ["python3", "-u", "/opt/scan/scan_server.py"]
