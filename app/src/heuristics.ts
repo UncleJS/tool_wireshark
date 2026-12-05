@@ -5,6 +5,7 @@
 import type { Extract, Flow } from "./extract.js";
 import { ipScope, isExternal } from "./net.js";
 import { SUSPICIOUS_PORTS, serviceFor } from "./services.js";
+import { formatInZone, fromEpoch } from "./time.js";
 
 export type Severity = "high" | "medium" | "low" | "info";
 
@@ -56,20 +57,51 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
   const out: Finding[] = [];
   const flows = [...ex.flows.values()];
 
-  // 1. Plaintext credentials
+  // 1. Plaintext credentials: one finding per client, server, server port and protocol.
   const credGroups = new Map<string, typeof ex.credentials>();
-  for (const c of ex.credentials) {
-    const k = `${c.protocol}|${c.client}|${c.server}`;
-    push(credGroups, k, c);
-  }
+  for (const c of ex.credentials) push(credGroups, `${c.protocol}|${c.client}|${c.server}|${c.dport}`, c);
+  const uniq = <T,>(a: T[]) => [...new Set(a)];
+  const upTo = (a: string[], n: number) => (a.length > n ? `${a.slice(0, n).join(", ")} and ${a.length - n} more` : a.join(", "));
+  const portMeaning = (port: number) => {
+    const svc = serviceFor("tcp", port);
+    return !svc ? "no well-known service on this port" : svc.name.startsWith("port ") ? `commonly ${svc.why}` : svc.name;
+  };
   for (const list of credGroups.values()) {
     const c = list[0];
     const ext = isExternal(c.server);
+    const sports = uniq(list.map((x) => x.sport).filter(Boolean)).map(String);
+    const parts: string[] = [];
+    parts.push(
+      `${label(c.client)}${sports.length ? ` port${sports.length > 1 ? "s" : ""} ${upTo(sports, 4)}` : ""} → ${label(c.server)}${c.dport ? ` port ${c.dport}` : ""} (${portMeaning(c.dport)}), ${c.protocol} without encryption: ${uniq(list.map((x) => x.detail)).join("; ")}.`,
+    );
+    const auths = uniq(list.map((x) => x.auth).filter((v): v is string => !!v));
+    if (auths.length) parts.push(`Header: ${upTo(auths, 3)}.`);
+    const reqs = list.filter((x) => x.http);
+    if (reqs.length) {
+      const lines = uniq(reqs.map((x) => `${x.http!.method} ${x.http!.host}${x.http!.uri}`));
+      parts.push(`Requests: ${upTo(lines, 3)}.`);
+      const uas = uniq(reqs.map((x) => x.http!.userAgent).filter(Boolean));
+      parts.push(`Client software: ${uas.length ? upTo(uas, 2) : "no User-Agent sent"}.`);
+      const servers = uniq(reqs.map((x) => x.http!.server).filter((v): v is string => !!v));
+      if (servers.length) parts.push(`Server software: ${upTo(servers, 2)}.`);
+      const codes = new Map<string, number>();
+      for (const x of reqs) {
+        const k = x.http!.status ? String(x.http!.status) : "no reply seen";
+        codes.set(k, (codes.get(k) ?? 0) + 1);
+      }
+      parts.push(`Server replied: ${[...codes].map(([k, n]) => `${k} ×${n}`).join(", ")}.`);
+    }
+    const times = list.map((x) => x.time).filter(Boolean);
+    const first = Math.min(...times), last = Math.max(...times);
+    parts.push(
+      `${list.length} time(s)${times.length ? (formatInZone(fromEpoch(last)) !== formatInZone(fromEpoch(first)) ? `, ${formatInZone(fromEpoch(first))} to ${formatInZone(fromEpoch(last))}` : `, at ${formatInZone(fromEpoch(first))}`) : ""}.`,
+    );
+    parts.push(`Anyone on the path can read them.${ext ? " The destination is on the internet." : ""}`);
     out.push({
       severity: ext ? "high" : "medium",
       source: "heuristic",
-      title: `Login details sent without encryption (${c.protocol})`,
-      detail: `${label(c.client)} sent credentials to ${label(c.server)} over ${c.protocol} without encryption: ${list.map((x) => x.detail).filter((v, i, a) => a.indexOf(v) === i).join("; ")}. Anyone on the path can read them.${ext ? " The destination is on the internet." : ""}`,
+      title: `Login details sent without encryption (${c.protocol}, port ${c.dport})`,
+      detail: parts.join(" "),
       evidence: fr(list.map((x) => x.frame)),
       time: c.time,
       hosts: [c.client, c.server],

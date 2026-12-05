@@ -37,6 +37,7 @@ const FIELDS = [
   "http.authorization",
   "http.user_agent",
   "http.server",
+  "http.response.code",
   "ftp.request.command",
   "ftp.request.arg",
   "pop.request.command",
@@ -93,8 +94,45 @@ export interface Credential {
   time: number;
   client: string;
   server: string;
+  /** Client (source) and server (destination) port. */
+  sport: number;
+  dport: number;
   protocol: string;
   detail: string;
+  /** Plain-HTTP requests only: the request, and the server's reply when it was seen. */
+  http?: { method: string; host: string; uri: string; userAgent: string; status?: number; server?: string };
+  /** What the Authorization header says, without anything secret (no password, token or signature). */
+  auth?: string;
+}
+
+/** Mask an identifier: first 4 and last 4 characters. */
+const mask = (v: string) => (v.length > 10 ? `${v.slice(0, 4)}…${v.slice(-4)}` : "…");
+
+/** Summarise an HTTP Authorization header without its secret parts. */
+export function describeAuth(header: string): string {
+  const scheme = header.split(" ")[0];
+  const rest = header.slice(scheme.length).trim();
+  const lower = scheme.toLowerCase();
+  if (lower.startsWith("aws4-")) {
+    const m = /Credential=([^/,\s]+)\/(\d{8})\/([^/]+)\/([^/]+)\//.exec(rest);
+    return m ? `signed for service "${m[4]}", region "${m[3]}", access key ID ${mask(m[1])}` : "AWS signature (credential scope not readable)";
+  }
+  if (lower === "aws") return `access key ID ${mask(rest.split(":")[0])}`;
+  if (lower === "basic") {
+    try {
+      const dec = Buffer.from(rest, "base64").toString("utf8");
+      const user = dec.includes(":") ? dec.slice(0, dec.indexOf(":")) : "";
+      return user ? `username "${user.slice(0, 60)}" (password not shown)` : "username not readable";
+    } catch {
+      return "username not readable";
+    }
+  }
+  if (lower === "digest") {
+    const u = /username="([^"]*)"/.exec(rest);
+    return u ? `username "${u[1].slice(0, 60)}"` : "Digest (no username)";
+  }
+  if (lower === "bearer") return "bearer token (not shown)";
+  return `${scheme} (contents not shown)`;
 }
 
 export interface HttpRequest {
@@ -171,6 +209,8 @@ export async function extract(file: string, onProgress?: (packets: number) => vo
     icmpUnreachable: 0,
   };
   const pendingDns = new Map<string, DnsQuery>();
+  /** HTTP credentials waiting for the server's reply, by "client:port>server:port". */
+  const pendingCreds = new Map<string, Credential[]>();
   const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
 
   for await (const line of rl) {
@@ -360,17 +400,47 @@ export async function extract(file: string, onProgress?: (packets: number) => vo
 
     // ---- plaintext credentials
     const auth = first(r["http.authorization"]);
-    if (auth) ex.credentials.push({ frame, time, client: src, server: dst, protocol: "HTTP", detail: `Authorization header (${auth.split(" ")[0]}) sent without encryption` });
+    if (auth) {
+      const c: Credential = {
+        frame,
+        time,
+        client: src,
+        server: dst,
+        sport,
+        dport,
+        protocol: "HTTP",
+        detail: `Authorization header (${auth.split(" ")[0]}) sent without encryption`,
+        auth: describeAuth(auth),
+        http: {
+          method: first(r["http.request.method"]),
+          host: first(r["http.host"]),
+          uri: (r["http.request.uri"] ?? "").split(AGG)[0].slice(0, 200),
+          userAgent: first(r["http.user_agent"]).slice(0, 200),
+        },
+      };
+      ex.credentials.push(c);
+      const k = `${src}:${sport}>${dst}:${dport}`;
+      pendingCreds.set(k, [...(pendingCreds.get(k) ?? []), c]);
+    }
+    const respCode = first(r["http.response.code"]);
+    if (respCode) {
+      const waiting = pendingCreds.get(`${dst}:${dport}>${src}:${sport}`);
+      const c = waiting?.shift();
+      if (c?.http) {
+        c.http.status = Number(respCode);
+        c.http.server = first(r["http.server"]).slice(0, 100) || undefined;
+      }
+    }
     const ftpCmd = first(r["ftp.request.command"]).toUpperCase();
     if (ftpCmd === "USER" || ftpCmd === "PASS")
-      ex.credentials.push({ frame, time, client: src, server: dst, protocol: "FTP", detail: ftpCmd === "USER" ? `FTP username "${first(r["ftp.request.arg"]).slice(0, 40)}"` : "FTP password sent in clear text" });
+      ex.credentials.push({ frame, time, client: src, server: dst, sport, dport, protocol: "FTP", detail: ftpCmd === "USER" ? `FTP username "${first(r["ftp.request.arg"]).slice(0, 40)}"` : "FTP password sent in clear text" });
     const popCmd = first(r["pop.request.command"]).toUpperCase();
-    if (popCmd === "USER" || popCmd === "PASS") ex.credentials.push({ frame, time, client: src, server: dst, protocol: "POP3", detail: `POP3 ${popCmd} sent in clear text` });
-    if (/\bLOGIN\b/i.test(first(r["imap.request"]))) ex.credentials.push({ frame, time, client: src, server: dst, protocol: "IMAP", detail: "IMAP LOGIN sent in clear text" });
-    if (/^AUTH$/i.test(first(r["smtp.req.command"])) && dport !== 465) ex.credentials.push({ frame, time, client: src, server: dst, protocol: "SMTP", detail: "SMTP AUTH (check whether STARTTLS was used first)" });
+    if (popCmd === "USER" || popCmd === "PASS") ex.credentials.push({ frame, time, client: src, server: dst, sport, dport, protocol: "POP3", detail: `POP3 ${popCmd} sent in clear text` });
+    if (/\bLOGIN\b/i.test(first(r["imap.request"]))) ex.credentials.push({ frame, time, client: src, server: dst, sport, dport, protocol: "IMAP", detail: "IMAP LOGIN sent in clear text" });
+    if (/^AUTH$/i.test(first(r["smtp.req.command"])) && dport !== 465) ex.credentials.push({ frame, time, client: src, server: dst, sport, dport, protocol: "SMTP", detail: "SMTP AUTH (check whether STARTTLS was used first)" });
     if (r["telnet.data"]) {
       const already = ex.credentials.some((c) => c.protocol === "Telnet" && c.client === src && c.server === dst);
-      if (!already) ex.credentials.push({ frame, time, client: src, server: dst, protocol: "Telnet", detail: "Telnet session: everything typed, including passwords, is readable" });
+      if (!already) ex.credentials.push({ frame, time, client: src, server: dst, sport, dport, protocol: "Telnet", detail: "Telnet session: everything typed, including passwords, is readable" });
     }
   }
 

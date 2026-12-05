@@ -244,6 +244,7 @@ async function showReport(id, fetchIt = true) {
 
 function route() {
   const m = location.hash.match(/^#report\/(\d+)$/);
+  document.body.classList.toggle("report-open", !!m);
   if (m) showReport(Number(m[1])).catch(() => {});
   else {
     $("#report-view").hidden = true;

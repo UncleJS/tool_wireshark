@@ -51,3 +51,6 @@ button.btn.del { min-width: 5.5rem; }
 .prog-detail { font-size: 0.85em; color: var(--muted); margin-top: 0.2rem; }
 .prog-bar { height: 6px; background: var(--border); border-radius: 3px; overflow: hidden; margin-top: 0.3rem; max-width: 22rem; }
 .prog-bar > span { display: block; height: 100%; background: var(--info); transition: width 0.4s; }
+
+/* Reports use the full window width. */
+body.report-open main { max-width: none; }
