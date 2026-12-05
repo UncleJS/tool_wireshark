@@ -747,6 +747,18 @@ async function showReport(id, fetchIt = true, markId = null) {
 
 // ---------------------------------------------------------------- lists page
 let listTab = "whitelist";
+/** The saved line text, with evidence links to the lookup providers (VirusTotal, AbuseIPDB) made clickable again.
+ *  Only these https hosts are linked; anything else from the capture stays plain text. */
+const PROVIDER_URL = /https:\/\/(?:www\.virustotal\.com|www\.abuseipdb\.com)\/[^\s|<>"']+/g;
+function linkProviders(text) {
+  let out = "", last = 0;
+  for (const m of String(text ?? "").matchAll(PROVIDER_URL)) {
+    out += escapeHtml(text.slice(last, m.index)) + `<a href="${escapeHtml(m[0])}" target="_blank" rel="noopener noreferrer">${escapeHtml(m[0])}</a>`;
+    last = m.index + m[0].length;
+  }
+  return out + escapeHtml(String(text ?? "").slice(last));
+}
+
 async function showLists() {
   await loadMarks();
   $("#login-view").hidden = true;
@@ -766,7 +778,7 @@ async function showLists() {
     : "<tr><th>Host</th><th>Line it was marked on</th><th>Section</th><th>Capture</th><th>Marked</th><th>Note</th><th></th></tr>";
   const body = rows.map((m) => `<tr>${listTab === "todo"
     ? `<td><label class="done"><input type="checkbox" data-id="${m.id}" ${m.done_UTC ? "checked" : ""}> ${m.done_UTC ? localTime(m.done_UTC) : ""}</label></td>`
-    : `<td><code>${escapeHtml(m.host)}</code></td>`}<td class="line">${escapeHtml(m.line_text)}</td><td>${escapeHtml(SECTION_NAME[m.section] ?? m.section)}</td><td>${capture(m)}</td><td>${localTime(m.created_UTC)}</td><td>${note(m)}</td><td class="actions">${open(m)}${remove(m)}</td></tr>`).join("");
+    : `<td><code>${escapeHtml(m.host)}</code></td>`}<td class="line">${linkProviders(m.line_text)}</td><td>${escapeHtml(SECTION_NAME[m.section] ?? m.section)}</td><td>${capture(m)}</td><td>${localTime(m.created_UTC)}</td><td>${note(m)}</td><td class="actions">${open(m)}${remove(m)}</td></tr>`).join("");
   $("#lists-table").innerHTML = `<thead>${head}</thead><tbody>${body || `<tr><td colspan="7">Nothing on this list yet. Use the Mark column in a report's Threats, Who's who, Contacted without a DNS lookup, Conversations explained or Things worth a look tab.</td></tr>`}</tbody>`;
   $("#lists-table").querySelectorAll("textarea.note").forEach(growNote);
 }
