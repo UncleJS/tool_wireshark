@@ -3,7 +3,9 @@
 // Renders an Analysis as a human-readable Markdown report.
 
 import type { Analysis, Host } from "./analyse.js";
-import type { Finding } from "./heuristics.js";
+import { sourceLabel } from "./blocklists.js";
+import type { Flow } from "./extract.js";
+import { portMeaning, upTo, type Finding } from "./heuristics.js";
 import { bytes, duration, formatInZone, fromEpoch, REPORT_TZ } from "./time.js";
 
 const MAX_FLOWS = 100;
@@ -46,10 +48,73 @@ function country(h: Host): string {
   return reg ? `registered: ${reg}` : "—";
 }
 
-function findingRows(list: Finding[]): string {
+const MAX_FINDING_FLOWS = 3;
+const MAX_FINDING_HOSTS = 3;
+
+/** One conversation: ports, what the port is for, outcome, data each way, packets, duration and times. */
+function connectionLine(f: Flow, a: Analysis): string {
+  const label = (ip: string) => a.hosts.get(ip)?.label ?? ip;
+  const l4 = f.proto === "tcp" || f.proto === "udp";
+  const sports = [...f.clientPorts].sort((x, y) => x - y).map(String);
+  const outcome =
+    f.proto !== "tcp" ? "" : f.established ? (f.resets ? `connected, ${f.resets} reset(s)` : "connected") : f.resets ? "refused (reset)" : "no answer";
+  const n = f.starts.length;
+  const span = f.last - f.first;
+  return [
+    `${f.proto.toUpperCase()} ${label(f.client)}${l4 && sports.length ? ` port${sports.length > 1 ? "s" : ""} ${upTo(sports, 4)}` : ""} → ${label(f.server)}${l4 ? ` port ${f.port} (${portMeaning(f.proto, f.port)})` : ""}`,
+    outcome,
+    `${bytes(f.bytesToServer)} sent, ${bytes(f.bytesToClient)} received, ${f.packets} packets`,
+    n > 1 ? `${n} ${f.proto === "tcp" ? "connections" : "sessions"}` : "",
+    span > 0 ? `${duration(span)}, ${t(f.first)} to ${t(f.last)}` : `at ${t(f.first)}`,
+  ]
+    .filter(Boolean)
+    .join("; ");
+}
+
+/** Who a host is: names seen, owner and network, country, reverse DNS and reputation already looked up. */
+function hostLine(h: Host): string {
+  const parts: string[] = [];
+  if (h.names.length) parts.push(`names seen: ${upTo([...new Map(h.names.map((n) => [n.name, `${n.name} (${n.kind})`])).values()], 3)}`);
+  if (h.scope !== "public") {
+    parts.push(h.role);
+    if (h.mac) parts.push(`MAC ${h.mac}`);
+  } else {
+    const org = h.rdap?.org ?? h.owner;
+    if (org) parts.push(`owner ${org}`);
+    if (h.rdap?.network || h.rdap?.range) parts.push(`network ${[h.rdap?.network, h.rdap?.range].filter(Boolean).join(", ")}`);
+    if (h.geo?.as) parts.push(h.geo.as);
+    const c = country(h);
+    if (c !== "—") parts.push(c);
+  }
+  if (h.rdns) parts.push(`reverse DNS ${h.rdns}`);
+  if (h.blocklists.length) parts.push(`on blocklists: ${h.blocklists.map((b) => sourceLabel(b).split(" (")[0]).join(", ")}`);
+  if (h.abuse && !h.abuse.error) parts.push(`AbuseIPDB ${h.abuse.score}% (${h.abuse.reports} reports)`);
+  if (h.vt && !h.vt.error) parts.push(`VirusTotal ${h.vt.malicious} malicious, ${h.vt.suspicious} suspicious`);
+  return `${h.label}: ${parts.length ? parts.join("; ") : "nothing more known"}`;
+}
+
+/** A display filter as a code span; never breaks the table or the span. */
+const filterCode = (s: string) => `\`${s.replace(/`/g, "").replace(/\|/g, "\\|").replace(/\r?\n/g, " ")}\``;
+
+/** The details cell: what happened, then connections, the other side, specific facts and how to check it. */
+function detailCell(f: Finding, a: Analysis): string {
+  const out = [esc(f.detail)];
+  const flows = [...new Map((f.flows ?? []).map((x) => [x.key, x])).values()].sort((x, y) => y.bytes - x.bytes);
+  for (const x of flows.slice(0, MAX_FINDING_FLOWS)) out.push(`**Connection:** ${esc(connectionLine(x, a))}`);
+  if (flows.length > MAX_FINDING_FLOWS) out.push(`**Connection:** and ${flows.length - MAX_FINDING_FLOWS} more`);
+  const ips = [...new Set([...f.hosts, ...flows.flatMap((x) => [x.client, x.server])])].filter((ip) => ip !== a.me && a.hosts.has(ip));
+  for (const ip of ips.slice(0, MAX_FINDING_HOSTS)) out.push(`**Other side:** ${esc(hostLine(a.hosts.get(ip)!))}`);
+  if (ips.length > MAX_FINDING_HOSTS) out.push(`**Other side:** and ${ips.length - MAX_FINDING_HOSTS} more hosts`);
+  for (const fact of f.facts ?? []) out.push(`**Fact:** ${esc(fact)}`);
+  if (f.filter) out.push(`**Check in Wireshark:** ${filterCode(f.filter)}`);
+  if (f.benign) out.push(`**Usually harmless when:** ${esc(f.benign)}`);
+  return out.join("<br>");
+}
+
+function findingRows(list: Finding[], a: Analysis): string {
   if (!list.length) return "_None._\n";
   let s = "| Severity | What | Details | Source | When | Evidence |\n|---|---|---|---|---|---|\n";
-  for (const f of list) s += `| ${icon[f.severity]} | **${esc(f.title)}** | ${esc(f.detail)} | ${sourceName[f.source]} | ${t(f.time)} | ${esc(f.evidence)} |\n`;
+  for (const f of list) s += `| ${icon[f.severity]} | **${esc(f.title)}** | ${detailCell(f, a)} | ${sourceName[f.source]} | ${t(f.time)} | ${esc(f.evidence)} |\n`;
   return s;
 }
 
@@ -109,7 +174,7 @@ export function renderReport(a: Analysis, originalName: string, generatedAt: Dat
   // ---------------------------------------------------------------- threats
   L.push("## Threats and red flags", "");
   L.push("High and medium findings from blocklists, the Suricata IDS, VirusTotal, AbuseIPDB and the built-in rules. Lower-risk items are under [Things worth a look](#things-worth-a-look).", "");
-  L.push(findingRows(threats));
+  L.push(findingRows(threats, a));
   L.push(back);
 
   // ---------------------------------------------------------------- who's who
@@ -231,7 +296,7 @@ export function renderReport(a: Analysis, originalName: string, generatedAt: Dat
   // ---------------------------------------------------------------- worth a look
   L.push("## Things worth a look", "");
   L.push("Low-risk and informational items: probably fine, but check that you recognise them.", "");
-  L.push(findingRows(worth));
+  L.push(findingRows(worth, a));
   L.push(back);
 
   // ---------------------------------------------------------------- method

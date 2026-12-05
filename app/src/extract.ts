@@ -73,6 +73,8 @@ export interface Flow {
   established: boolean;
   protocols: Set<string>;
   names: Set<string>; // SNI / HTTP host seen on this flow
+  /** Client-side (source) ports used, up to 1000. */
+  clientPorts: Set<number>;
   firstFrame: number;
   /** Internal: a SYN was seen, and the last SYN time per client port (to skip retransmissions). */
   synSeen?: boolean;
@@ -305,6 +307,7 @@ export async function extract(file: string, onProgress?: (packets: number) => vo
           established: false,
           protocols: new Set(),
           names: new Set(),
+          clientPorts: new Set(),
           firstFrame: frame,
         };
         ex.flows.set(key, flow);
@@ -312,6 +315,7 @@ export async function extract(file: string, onProgress?: (packets: number) => vo
     }
     flow.packets++;
     flow.bytes += len;
+    if ((l4 === "tcp" || l4 === "udp") && flow.clientPorts.size < 1000) flow.clientPorts.add(toServer ? sport : dport);
     if (toServer) flow.bytesToServer += len;
     else flow.bytesToClient += len;
     if (proto !== "TCP" && proto !== "UDP") flow.protocols.add(proto);

@@ -5,7 +5,7 @@
 import type { Extract, Flow } from "./extract.js";
 import { ipScope, isExternal } from "./net.js";
 import { SUSPICIOUS_PORTS, serviceFor } from "./services.js";
-import { formatInZone, fromEpoch } from "./time.js";
+import { bytes, duration, formatInZone, fromEpoch } from "./time.js";
 
 export type Severity = "high" | "medium" | "low" | "info";
 
@@ -17,7 +17,45 @@ export interface Finding {
   evidence: string;
   time?: number;
   hosts: string[];
+  /** Conversations involved, shown as connection details. */
+  flows?: Flow[];
+  /** Facts specific to this kind of finding. */
+  facts?: string[];
+  /** Wireshark display filter for exactly these packets. */
+  filter?: string;
+  /** What the harmless explanation usually looks like. */
+  benign?: string;
 }
+
+/** What a port is usually used for. */
+export function portMeaning(proto: string, port: number): string {
+  const svc = serviceFor(proto, port);
+  return !svc ? "no well-known service on this port" : svc.name.startsWith("port ") ? `commonly ${svc.why}` : svc.name;
+}
+
+/** DNS query type number as its name. */
+const DNS_TYPES: Record<string, string> = { "1": "A", "2": "NS", "5": "CNAME", "6": "SOA", "12": "PTR", "15": "MX", "16": "TXT", "28": "AAAA", "33": "SRV", "64": "SVCB", "65": "HTTPS", "255": "ANY" };
+const dnsType = (t: string) => DNS_TYPES[t] ?? (t || "?");
+
+const addrField = (ip: string) => (ip.includes(":") ? "ipv6.addr" : "ip.addr");
+const srcField = (ip: string) => (ip.includes(":") ? "ipv6.src" : "ip.src");
+const dstField = (ip: string) => (ip.includes(":") ? "ipv6.dst" : "ip.dst");
+export const addrFilter = (ip: string) => `${addrField(ip)}==${ip}`;
+export const pairFilter = (a: string, b: string) => `${addrFilter(a)} and ${addrFilter(b)}`;
+/** Display filter for one conversation (client, server, server port). */
+export const flowFilter = (f: Flow) => `${pairFilter(f.client, f.server)}${f.proto === "tcp" || f.proto === "udp" ? ` and ${f.proto}.port==${f.port}` : ""}`;
+const SYN_ONLY = "tcp.flags.syn==1 and tcp.flags.ack==0";
+/** Quote a value for a display filter string. */
+export const fq = (v: string) => `"${v.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+/** "a, b, c and 7 more". */
+export const upTo = (a: string[], n: number) => (a.length > n ? `${a.slice(0, n).join(", ")} and ${a.length - n} more` : a.join(", "));
+const uniq = <T,>(a: T[]) => [...new Set(a)];
+/** Count values: "a ×3, b ×1", most frequent first. */
+const tally = (a: string[], n = 5) => {
+  const m = new Map<string, number>();
+  for (const v of a) m.set(v, (m.get(v) ?? 0) + 1);
+  return upTo([...m].sort((x, y) => y[1] - x[1]).map(([k, c]) => `${k} ×${c}`), n);
+};
 
 /** Append to a list in a map without copying the list. */
 export function push<K, V>(m: Map<K, V[]>, k: K, v: V): void {
@@ -60,19 +98,13 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
   // 1. Plaintext credentials: one finding per client, server, server port and protocol.
   const credGroups = new Map<string, typeof ex.credentials>();
   for (const c of ex.credentials) push(credGroups, `${c.protocol}|${c.client}|${c.server}|${c.dport}`, c);
-  const uniq = <T,>(a: T[]) => [...new Set(a)];
-  const upTo = (a: string[], n: number) => (a.length > n ? `${a.slice(0, n).join(", ")} and ${a.length - n} more` : a.join(", "));
-  const portMeaning = (port: number) => {
-    const svc = serviceFor("tcp", port);
-    return !svc ? "no well-known service on this port" : svc.name.startsWith("port ") ? `commonly ${svc.why}` : svc.name;
-  };
   for (const list of credGroups.values()) {
     const c = list[0];
     const ext = isExternal(c.server);
     const sports = uniq(list.map((x) => x.sport).filter(Boolean)).map(String);
     const parts: string[] = [];
     parts.push(
-      `${label(c.client)}${sports.length ? ` port${sports.length > 1 ? "s" : ""} ${upTo(sports, 4)}` : ""} → ${label(c.server)}${c.dport ? ` port ${c.dport}` : ""} (${portMeaning(c.dport)}), ${c.protocol} without encryption: ${uniq(list.map((x) => x.detail)).join("; ")}.`,
+      `${label(c.client)}${sports.length ? ` port${sports.length > 1 ? "s" : ""} ${upTo(sports, 4)}` : ""} → ${label(c.server)}${c.dport ? ` port ${c.dport}` : ""} (${portMeaning("tcp", c.dport)}), ${c.protocol} without encryption: ${uniq(list.map((x) => x.detail)).join("; ")}.`,
     );
     const auths = uniq(list.map((x) => x.auth).filter((v): v is string => !!v));
     if (auths.length) parts.push(`Header: ${upTo(auths, 3)}.`);
@@ -105,6 +137,9 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
       evidence: fr(list.map((x) => x.frame)),
       time: c.time,
       hosts: [c.client, c.server],
+      flows: flows.filter((f) => f.client === c.client && f.server === c.server && f.port === c.dport),
+      filter: `${pairFilter(c.client, c.server)} and tcp.port==${c.dport}${c.protocol === "HTTP" ? " and http.authorization" : ""}`,
+      benign: "Often a device or service on your own network that was set up without HTTPS/TLS. It still works, but anyone on the same network can read and reuse the login.",
     });
   }
 
@@ -117,10 +152,19 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
       severity: posts.length ? "medium" : "low",
       source: "heuristic",
       title: `Unencrypted web traffic to ${list[0].host}`,
-      detail: `${list.length} plain-HTTP request(s) to ${label(server)} (${list.slice(0, 3).map((h) => `${h.method} ${h.uri}`).join(", ")}${list.length > 3 ? ", …" : ""}).${posts.length ? ` ${posts.length} of them upload data (POST/PUT), which is readable in transit.` : ""}`,
+      detail: `${list.length} plain-HTTP request(s) to ${label(server)}.${posts.length ? ` ${posts.length} of them upload data (POST/PUT), which is readable in transit.` : ""}`,
       evidence: fr(list.map((h) => h.frame)),
       time: list[0].time,
       hosts: [list[0].client, server],
+      flows: flows.filter((f) => f.server === server && f.proto === "tcp"),
+      facts: [
+        `Requests: ${upTo(uniq(list.map((h) => `${h.method} ${h.host}${h.uri.slice(0, 120)}`)), 5)}`,
+        `Methods: ${tally(list.map((h) => h.method))}`,
+        `Client software: ${upTo(uniq(list.map((h) => h.userAgent).filter(Boolean)), 3) || "no User-Agent sent"}`,
+        `Sent by: ${upTo(uniq(list.map((h) => label(h.client))), 3)}`,
+      ],
+      filter: `http and ${addrFilter(server)}`,
+      benign: "Software updates, operating-system connectivity checks, and certificate revocation lookups (OCSP/CRL) still use plain HTTP. Logins, forms and personal data should not.",
     });
   }
 
@@ -134,10 +178,17 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
     const b = `${f.client}|${f.port}`;
     push(bySrcPort, b, f);
   }
+  const span = (list: Flow[]) => {
+    const a = minOf(list.map((f) => f.first)) ?? 0;
+    const b = Math.max(...list.map((f) => f.last));
+    return b > a ? `over ${duration(b - a)}` : "within a second";
+  };
   for (const [k, list] of bySrcDst) {
     const failed = list.filter((f) => !f.established).length;
     if (list.length >= 15 && failed / list.length > 0.6) {
       const [src, dst] = k.split("|");
+      const ports = list.map((f) => f.port).sort((a, b) => a - b);
+      const open = list.filter((f) => f.established).map((f) => f.port).sort((a, b) => a - b);
       out.push({
         severity: isExternal(src) ? "high" : "medium",
         source: "heuristic",
@@ -146,6 +197,13 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
         evidence: fr(list.map((f) => f.firstFrame)),
         time: minOf(list.map((f) => f.first)),
         hosts: [src, dst],
+        facts: [
+          `Ports tried: ${upTo(ports.map(String), 25)}`,
+          `Ports that answered: ${open.length ? upTo(open.map(String), 25) : "none"}`,
+          `Timing: ${list.length} ports ${span(list)}`,
+        ],
+        filter: `${srcField(src)}==${src} and ${dstField(dst)}==${dst} and ${SYN_ONLY}`,
+        benign: "Network inventory or security tools, a NAS or monitoring system checking devices, or a scan you ran yourself (nmap, Advanced IP Scanner).",
       });
     }
   }
@@ -153,6 +211,7 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
     const failed = list.filter((f) => !f.established).length;
     if (list.length >= 15 && failed / list.length > 0.6) {
       const [src, port] = k.split("|");
+      const answered = list.filter((f) => f.established).map((f) => label(f.server));
       out.push({
         severity: "medium",
         source: "heuristic",
@@ -161,6 +220,14 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
         evidence: fr(list.map((f) => f.firstFrame)),
         time: minOf(list.map((f) => f.first)),
         hosts: [src],
+        facts: [
+          `Port ${port}: ${portMeaning("tcp", Number(port))}`,
+          `Hosts tried: ${upTo(list.map((f) => f.server), 15)}`,
+          `Hosts that answered: ${answered.length ? upTo(answered, 10) : "none"}`,
+          `Timing: ${list.length} hosts ${span(list)}`,
+        ],
+        filter: `${srcField(src)}==${src} and tcp.dstport==${port} and ${SYN_ONLY}`,
+        benign: "Device discovery on your own network (printers, casting, smart-home hubs, management software) tries the same port on every address.",
       });
     }
   }
@@ -181,16 +248,38 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
         evidence: fr([f.firstFrame]),
         time: f.first,
         hosts: [f.client, f.server],
+        flows: [f],
+        facts: [
+          `Interval: ${duration(mean)} on average, varying by ±${sd.toFixed(1)} s (${Math.round((sd / mean) * 100)}%)`,
+          `Check-ins: ${f.starts.length}, from ${formatInZone(fromEpoch(f.starts[0]))} to ${formatInZone(fromEpoch(f.starts[f.starts.length - 1]))}`,
+          `Data per check-in: about ${bytes(f.bytesToServer / f.starts.length)} sent and ${bytes(f.bytesToClient / f.starts.length)} received`,
+          ...(f.names.size ? [`Names used: ${upTo([...f.names], 3)}`] : []),
+        ],
+        filter: flowFilter(f),
+        benign: "Update checks, push notifications, chat apps, monitoring and backup agents, and smart devices all check in on a fixed timer.",
       });
     }
   }
 
   // 5. DNS: tunnelling / random-looking names / many failures
+  const dnsFacts = (qs: typeof ex.dns) => [
+    `Asked by: ${tally(qs.map((q) => label(q.client)), 3)}`,
+    `Query types: ${tally(qs.map((q) => dnsType(q.type)), 4)}`,
+    `Answers: ${(() => {
+      const ans = qs.filter((q) => q.rcode !== null);
+      if (!ans.length) return "no replies seen";
+      const nx = ans.filter((q) => q.rcode === 3).length;
+      const ips = uniq(ans.flatMap((q) => q.answers));
+      return `${ans.length - nx} answered, ${nx} "no such name"${ips.length ? `; addresses/names returned: ${upTo(ips, 5)}` : ""}`;
+    })()}`,
+  ];
   const longNames = ex.dns.filter((q) => {
     const first = q.name.split(".")[0];
     return q.name.length > 60 || (first.length >= 20 && entropy(first) > 3.8 && !q.name.endsWith(".local"));
   });
   if (longNames.length) {
+    const bases = tally(longNames.map((q) => baseDomain(q.name)), 4);
+    const topBase = baseDomain(longNames[0].name);
     out.push({
       severity: longNames.length >= 10 ? "medium" : "low",
       source: "heuristic",
@@ -199,6 +288,9 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
       evidence: fr(longNames.map((q) => q.frame)),
       time: longNames[0].time,
       hosts: [...new Set(longNames.map((q) => q.client))],
+      facts: [`Under: ${bases}`, ...dnsFacts(longNames)],
+      filter: `dns.qry.name contains ${fq(topBase)}`,
+      benign: "Anti-virus and anti-spam services look files and senders up by hash, and some CDNs and analytics use long generated names. One well-known company's domain is usually harmless.",
     });
   }
   const subCount = new Map<string, Set<string>>();
@@ -209,13 +301,18 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
   }
   for (const [b, names] of subCount) {
     if (names.size >= 40) {
+      const qs = ex.dns.filter((q) => baseDomain(q.name) === b);
       out.push({
         severity: "medium",
         source: "heuristic",
         title: `Many different sub-names under ${b}`,
         detail: `${names.size} unique names under ${b} were looked up. That is typical of DNS tunnelling or data exfiltration over DNS, unless ${b} is a known CDN or tracking service.`,
-        evidence: `${names.size} names`,
-        hosts: [],
+        evidence: fr(qs.map((q) => q.frame)),
+        time: minOf(qs.map((q) => q.time)),
+        hosts: uniq(qs.map((q) => q.client)),
+        facts: [`Examples: ${upTo([...names].slice(0, 5).map((n) => n.slice(0, 80)), 5)}`, `Lookups: ${qs.length}`, ...dnsFacts(qs)],
+        filter: `dns.qry.name contains ${fq(b)}`,
+        benign: "CDNs, ad and tracking networks, and spam blocklist lookups (DNSBL) use many sub-names under one domain.",
       });
     }
   }
@@ -229,6 +326,9 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
       evidence: fr(nx.map((q) => q.frame)),
       time: nx[0].time,
       hosts: [...new Set(nx.map((q) => q.client))],
+      facts: [`Most asked: ${tally(nx.map((q) => q.name.slice(0, 80)), 6)}`, `Under: ${tally(nx.map((q) => baseDomain(q.name)), 4)}`, `Asked by: ${tally(nx.map((q) => label(q.client)), 3)}`],
+      filter: "dns.flags.rcode==3",
+      benign: "The operating system adds your search domain (e.g. name.lan) before trying the real name, and old shortcuts or misconfigured apps keep asking for names that are gone.",
     });
   }
 
@@ -244,6 +344,10 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
         evidence: fr([f.firstFrame]),
         time: f.first,
         hosts: [f.client, f.server],
+        flows: [f],
+        facts: [`Port ${f.port}: ${portMeaning(f.proto, f.port)}`, ...(f.protocols.size ? [`Protocols seen: ${upTo([...f.protocols], 5)}`] : [])],
+        filter: flowFilter(f),
+        benign: "Some games, VPNs, peer-to-peer apps and remote-support tools use these ports legitimately.",
       });
     } else if (!serviceFor(f.proto, f.port) && f.port > 1024 && f.bytes > 0 && (f.proto === "udp" || f.established)) {
       out.push({
@@ -254,6 +358,10 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
         evidence: fr([f.firstFrame]),
         time: f.first,
         hosts: [f.client, f.server],
+        flows: [f],
+        facts: f.protocols.size ? [`Protocols seen: ${upTo([...f.protocols], 5)}`] : [],
+        filter: flowFilter(f),
+        benign: "Games, video calls, VPNs and many cloud apps use their own ports.",
       });
     }
   }
@@ -262,14 +370,22 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
   const failedFlows = flows.filter((f) => f.proto === "tcp" && !f.established && f.starts.length > 0 && ipScope(f.server) !== "loopback");
   const failedTotal = failedFlows.reduce((a, f) => a + f.starts.length, 0);
   if (failedTotal >= 10) {
-    const top = [...failedFlows].sort((a, b) => b.starts.length - a.starts.length).slice(0, 5);
+    const sorted = [...failedFlows].sort((a, b) => b.starts.length - a.starts.length);
+    const top = sorted.slice(0, 5);
     out.push({
       severity: "low",
       source: "heuristic",
       title: `${failedTotal} connection attempts got no answer`,
       detail: `Mostly to ${top.map((f) => `${label(f.server)}:${f.port} (${f.starts.length}×)`).join(", ")}. Usually a service that is down or blocked by a firewall; large numbers can mean scanning or malware trying dead servers.`,
       evidence: fr(top.map((f) => f.firstFrame)),
+      time: minOf(failedFlows.map((f) => f.first)),
       hosts: top.map((f) => f.server),
+      facts: [
+        `All destinations (${sorted.length}): ${upTo(sorted.map((f) => `${label(f.server)}:${f.port} (${portMeaning("tcp", f.port)}) ${f.starts.length}× from ${label(f.client)}`), 20)}`,
+        `Refused (reset) vs. no answer at all: ${sorted.filter((f) => f.resets > 0).length} refused, ${sorted.filter((f) => f.resets === 0).length} silent`,
+      ],
+      filter: `(${top.map((f) => `(${addrFilter(f.server)} and tcp.port==${f.port})`).join(" or ")}) and (tcp.flags.syn==1 or tcp.flags.reset==1)`,
+      benign: "A service that is switched off, a firewall dropping traffic, a device that left the network, or apps trying IPv6 or an old server before falling back.",
     });
   }
   const resets = flows.filter((f) => f.resets >= 5 && ipScope(f.server) !== "loopback");
@@ -282,12 +398,17 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
       evidence: fr([f.firstFrame]),
       time: f.first,
       hosts: [f.client, f.server],
+      flows: [f],
+      facts: [`Port ${f.port}: ${portMeaning(f.proto, f.port)}`],
+      filter: `${flowFilter(f)} and tcp.flags.reset==1`,
+      benign: "A closed port, a server or load balancer closing idle connections, or an app hanging up abruptly instead of closing cleanly.",
     });
   }
 
   // 8. Large uploads to the internet
   for (const f of flows) {
     if (isExternal(f.server) && f.bytesToServer > 20 * 1024 * 1024 && f.bytesToServer > f.bytesToClient * 3) {
+      const secs = Math.max(1, f.last - f.first);
       out.push({
         severity: "low",
         source: "heuristic",
@@ -296,6 +417,10 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
         evidence: fr([f.firstFrame]),
         time: f.first,
         hosts: [f.client, f.server],
+        flows: [f],
+        facts: [`Average upload speed: ${bytes(f.bytesToServer / secs)}/s over ${duration(secs)}`, ...(f.names.size ? [`Names used: ${upTo([...f.names], 3)}`] : [])],
+        filter: flowFilter(f),
+        benign: "Backups, cloud storage sync, photo uploads, video calls and screen sharing.",
       });
     }
   }

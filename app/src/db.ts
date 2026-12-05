@@ -73,6 +73,7 @@ const SCHEMA = [
     value VARCHAR(255) NOT NULL,
     range_start INT UNSIGNED NULL,
     range_end INT UNSIGNED NULL,
+    info VARCHAR(255) NULL,
     KEY (source),
     KEY (kind, value)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
@@ -100,6 +101,8 @@ export async function initDb(): Promise<void> {
       for (const sql of SCHEMA) await pool.query(sql);
       // Databases created before URL entries existed.
       await pool.query("ALTER TABLE blocklist_entries MODIFY kind ENUM('ip','domain','url') NOT NULL");
+      // Databases created before entry details (malware family, first seen) were kept.
+      await pool.query("ALTER TABLE blocklist_entries ADD COLUMN IF NOT EXISTS info VARCHAR(255) NULL");
       // Work interrupted by a restart is not resumed; mark it so the UI does not wait forever.
       await pool.query(
         "UPDATE captures SET status='failed', error='Interrupted by an app restart; upload again.' WHERE status IN ('queued','processing')",

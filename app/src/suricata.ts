@@ -18,6 +18,8 @@ export interface SuricataAlert {
   signature_id: number;
   category: string;
   severity: number;
+  /** HTTP request, TLS name or DNS name the alert was about, when logged. */
+  matched?: string[];
 }
 
 export interface SuricataResult {

@@ -56,6 +56,29 @@ def strictly_under(path: str, sub: str) -> bool:
     return os.path.realpath(path).startswith(base + os.sep)
 
 
+def matched(ev):
+    """What the alert was about: HTTP request, TLS name or DNS name, when Suricata logged it."""
+    out = []
+    h = ev.get("http") or {}
+    if h.get("hostname") or h.get("url"):
+        out.append("HTTP %s %s%s" % (h.get("http_method") or "", h.get("hostname") or "", (h.get("url") or "")[:200]))
+    if h.get("http_user_agent"):
+        out.append("User-Agent %s" % h["http_user_agent"][:120])
+    t = ev.get("tls") or {}
+    if t.get("sni"):
+        out.append("TLS name %s" % t["sni"])
+    d = ev.get("dns") or {}
+    qs = d.get("queries") or d.get("query") or []
+    if isinstance(qs, dict):
+        qs = [qs]
+    names = [q.get("rrname") for q in qs if isinstance(q, dict) and q.get("rrname")]
+    if d.get("rrname"):
+        names.append(d["rrname"])
+    if names:
+        out.append("DNS name %s" % ", ".join(sorted(set(names))[:3]))
+    return out
+
+
 def scan(pcap: str, out: str) -> dict:
     if not os.path.exists(RULES):
         return {"error": "no Suricata rules available yet", "alerts": []}
@@ -83,6 +106,7 @@ def scan(pcap: str, out: str) -> dict:
                     "proto": ev.get("proto"), "app_proto": ev.get("app_proto"),
                     "signature": a.get("signature"), "signature_id": a.get("signature_id"),
                     "category": a.get("category"), "severity": a.get("severity"),
+                    "matched": matched(ev),
                 })
     result = {"alerts": alerts, "exit_code": proc.returncode}
     if proc.returncode != 0:

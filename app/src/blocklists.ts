@@ -54,6 +54,8 @@ interface Entry {
   value: string;
   start?: number;
   end?: number;
+  /** What the list says about the entry (malware family, threat type, first seen). */
+  info?: string;
 }
 
 /** Host part of a URL, or of "ip:port", as an IP or domain entry. */
@@ -128,22 +130,27 @@ function parse(parser: Parser, text: string): Entry[] {
         if (!Number.isFinite(seen) || seen < Date.now() - THREATFOX_MAX_AGE_DAYS * 86400000) continue;
       }
       const type = parser === "threatfox-csv" ? (f[3] ?? "") : "url";
+      // ThreatFox: threat_type 4, malware_printable 7, first_seen 0. URLhaus: dateadded 1, threat 5, tags 6.
+      const info = (parser === "threatfox-csv"
+        ? [f[7] && `malware ${f[7]}`, f[4] && `threat type ${f[4].replace(/_/g, " ")}`, f[0] && `first seen ${f[0]} UTC`]
+        : [f[5] && `threat ${f[5].replace(/_/g, " ")}`, f[6] && `tags ${f[6]}`, f[1] && `added ${f[1]} UTC`]
+      ).filter(Boolean).join(", ").slice(0, 255) || undefined;
       if (type === "url") {
         // A malware URL only flags that exact URL, never the whole (often shared) site.
         const n = normalizeUrl(f[2] ?? "");
-        if (n) out.push({ kind: "url", value: urlKey(n) });
+        if (n) out.push({ kind: "url", value: urlKey(n), info });
         continue;
       }
       if (type !== "domain" && type !== "ip:port") continue;
       const e = hostEntry(f[2] ?? "");
-      if (e) out.push(e);
+      if (e) out.push({ ...e, info });
       continue;
     }
     if (parser === "spamhaus-json") {
       try {
         const o = JSON.parse(line);
         const r = o.cidr ? cidrRange(o.cidr) : null;
-        if (r) out.push({ kind: "ip", value: o.cidr, start: r[0], end: r[1] });
+        if (r) out.push({ kind: "ip", value: o.cidr, start: r[0], end: r[1], info: o.sblid ? `Spamhaus record ${o.sblid}` : undefined });
       } catch {
         /* trailer lines */
       }
@@ -226,8 +233,8 @@ async function refreshSource(s: Source): Promise<void> {
       await conn.beginTransaction();
       await conn.query("DELETE FROM blocklist_entries WHERE source=?", [s.id]);
       for (let i = 0; i < entries.length; i += 2000) {
-        const rows = entries.slice(i, i + 2000).map((e) => [s.id, e.kind, e.value, e.start ?? null, e.end ?? null]);
-        await conn.query("INSERT INTO blocklist_entries (source, kind, value, range_start, range_end) VALUES ?", [rows]);
+        const rows = entries.slice(i, i + 2000).map((e) => [s.id, e.kind, e.value, e.start ?? null, e.end ?? null, e.info ?? null]);
+        await conn.query("INSERT INTO blocklist_entries (source, kind, value, range_start, range_end, info) VALUES ?", [rows]);
       }
       await conn.query(
         `INSERT INTO blocklist_sources (source, url, entry_count, error, fetched_UTC) VALUES (?, ?, ?, NULL, UTC_TIMESTAMP())
@@ -321,6 +328,23 @@ export async function matchUrl(url: string): Promise<string[]> {
 export async function matchDomain(domain: string): Promise<string[]> {
   if (!index) await loadIndex();
   return index!.domains.get(domain.toLowerCase().replace(/\.$/, "")) ?? [];
+}
+
+/** The list entries that match a hit, with what each list says about it. Only called for matches. */
+export async function entryDetails(kind: "ip" | "domain" | "url", value: string): Promise<string[]> {
+  let rows: unknown;
+  if (kind === "ip") {
+    const n = cidrRange(value)?.[0];
+    if (n === undefined) return [];
+    [rows] = await pool.query("SELECT source, value, info FROM blocklist_entries WHERE kind='ip' AND range_start<=? AND range_end>=? LIMIT 10", [n, n]);
+  } else {
+    const n = kind === "url" ? normalizeUrl(value) : value.toLowerCase().replace(/\.$/, "");
+    if (!n) return [];
+    [rows] = await pool.query("SELECT source, value, info FROM blocklist_entries WHERE kind=? AND value=? LIMIT 10", [kind, kind === "url" ? urlKey(n) : n]);
+  }
+  return (rows as { source: string; value: string; info: string | null }[]).map(
+    (r) => `${SOURCES.find((x) => x.id === r.source)?.label.split(" (")[0] ?? r.source}${kind === "ip" && r.value !== value ? ` (range ${r.value})` : ""}: ${r.info ?? "no details given by this list"}`,
+  );
 }
 
 export async function blocklistStatus(): Promise<{ source: string; label: string; entries: number; fetched_UTC: Date | null; error: string | null }[]> {

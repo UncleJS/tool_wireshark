@@ -5,8 +5,8 @@
 import path from "node:path";
 import { abuseIpDb, ABUSE_KEY, geolocate, mapLimit, rdap, reverseDns, virusTotal, VT_KEY, VT_MAX, type AbuseResult, type Geo, type Rdap, type VtResult } from "./enrich.js";
 import { extract, type Extract, type Flow } from "./extract.js";
-import { heuristics, minOf, push, type Finding } from "./heuristics.js";
-import { blocklistStatus, matchDomain, matchIp, matchUrl, sourceLabel } from "./blocklists.js";
+import { addrFilter, flowFilter, fq, heuristics, minOf, pairFilter, push, upTo, type Finding } from "./heuristics.js";
+import { blocklistStatus, entryDetails, matchDomain, matchIp, matchUrl, sourceLabel } from "./blocklists.js";
 import { ipScope, isExternal, type Scope } from "./net.js";
 import { domainOwner, domainPurpose, serviceFor } from "./services.js";
 import { formatInZone } from "./time.js";
@@ -214,6 +214,10 @@ export async function analyse(file: string, workDir: string, progress: Progress)
         evidence: `frames ${fl.slice(0, 8).map((f) => f.firstFrame).join(", ")}`,
         time: minOf(fl.map((f) => f.first)),
         hosts: [h.ip],
+        flows: fl,
+        facts: (await entryDetails("ip", h.ip)).map((e) => `List entry: ${e}`),
+        filter: addrFilter(h.ip),
+        benign: "Shared hosting, CDN and cloud addresses get listed when a past user misbehaved, and broad lists (FireHOL, Spamhaus DROP) cover whole networks. A match on a botnet list such as Feodo or ThreatFox is a strong signal.",
       });
     }
   }
@@ -224,6 +228,9 @@ export async function analyse(file: string, workDir: string, progress: Progress)
     const lists = await matchDomain(d);
     if (lists.length) {
       const q = ex.dns.find((x) => x.name === d);
+      const qs = ex.dns.filter((x) => x.name === d);
+      const fl = [...ex.flows.values()].filter((f) => f.names.has(d));
+      const answers = [...new Set(qs.flatMap((x) => x.answers))];
       findings.push({
         severity: "high",
         source: "blocklist",
@@ -232,6 +239,14 @@ export async function analyse(file: string, workDir: string, progress: Progress)
         evidence: q ? `frame ${q.frame}` : "TLS/HTTP name",
         time: q?.time,
         hosts: q ? [q.client] : [],
+        flows: fl,
+        facts: [
+          ...(await entryDetails("domain", d)).map((e) => `List entry: ${e}`),
+          ...(qs.length ? [`DNS: asked ${qs.length}× by ${upTo([...new Set(qs.map((x) => label(x.client)))], 3)}; answers: ${answers.length ? upTo(answers, 5) : "none seen"}`] : []),
+          ...(fl.length ? [] : ["No connection to it was seen in this capture, only the lookup."]),
+        ],
+        filter: `dns.qry.name==${fq(d)} or tls.handshake.extensions_server_name==${fq(d)} or http.host==${fq(d)}`,
+        benign: "A lookup alone can come from a link preview, an ad, or security software checking the name. Connections that follow the lookup matter more.",
       });
     }
   }
@@ -256,6 +271,13 @@ export async function analyse(file: string, workDir: string, progress: Progress)
       evidence: `frames ${reqs.slice(0, 8).map((r) => r.frame).join(", ")}`,
       time: minOf(reqs.map((r) => r.time)),
       hosts: [...clients, reqs[0].server],
+      flows: [...ex.flows.values()].filter((f) => f.server === reqs[0].server && clients.includes(f.client) && f.proto === "tcp"),
+      facts: [
+        ...(await entryDetails("url", url)).map((e) => `List entry: ${e}`),
+        `Client software: ${upTo([...new Set(reqs.map((r) => r.userAgent).filter(Boolean))], 3) || "no User-Agent sent"}`,
+      ],
+      filter: `http.host==${fq(reqs[0].host)} and http.request.uri contains ${fq(reqs[0].uri.slice(0, 100))}`,
+      benign: "Rarely harmless. A security scanner or a researcher may fetch known-bad URLs on purpose; otherwise check what was downloaded (File > Export Objects > HTTP in Wireshark).",
     });
   }
 
@@ -276,6 +298,22 @@ export async function analyse(file: string, workDir: string, progress: Progress)
       evidence: list.slice(0, 3).map((x) => (Number.isNaN(Date.parse(x.timestamp)) ? x.timestamp : formatInZone(new Date(x.timestamp)))).join(", "),
       time: Date.parse(a.timestamp) / 1000 || undefined,
       hosts: [a.src_ip, a.dest_ip],
+      flows: [...ex.flows.values()].filter((f) =>
+        list.some((x) => ((f.client === x.src_ip && f.server === x.dest_ip) || (f.client === x.dest_ip && f.server === x.src_ip)) && (!x.dest_port || !x.src_port || f.port === x.dest_port || f.port === x.src_port)),
+      ),
+      facts: [
+        `Rule category: ${a.category || "uncategorised"}; Suricata priority ${a.severity} (1 is the most serious)`,
+        `Protocol: ${a.proto}${a.app_proto && a.app_proto !== "failed" ? ` / ${a.app_proto}` : ""}`,
+        ...(() => {
+          const m = [...new Set(list.flatMap((x) => x.matched ?? []))];
+          return m.length ? [`What matched: ${upTo(m, 4)}`] : [];
+        })(),
+        `Rule text: search "sid:${a.signature_id}" in the Emerging Threats Open rules`,
+      ],
+      filter: `${pairFilter(a.src_ip, a.dest_ip)}${a.dest_port && (a.proto === "TCP" || a.proto === "UDP") && list.every((x) => x.dest_port === a.dest_port) ? ` and ${a.proto.toLowerCase()}.port==${a.dest_port}` : ""}`,
+      benign: a.category?.match(/policy|informational|not suspicious|misc activity/i)
+        ? "Policy and information rules flag ordinary software (update checks, remote-access tools, app stores) that some networks want to know about, not attacks."
+        : "IDS rules can match ordinary traffic by chance, especially generic ones. Several different rules on the same host, or a trojan/malware category, is much stronger.",
     });
   }
 
@@ -296,6 +334,13 @@ export async function analyse(file: string, workDir: string, progress: Progress)
           evidence: `https://www.abuseipdb.com/check/${h.ip}`,
           time: firstContact.get(h.ip),
           hosts: [h.ip],
+          flows: [...ex.flows.values()].filter((f) => f.server === h.ip || f.client === h.ip),
+          facts: [
+            `Last reported: ${h.abuse.lastReported ? h.abuse.lastReported.replace("T", " ").replace(/\+00:00$|Z$/, "").slice(0, 19) + " UTC" : "unknown"}`,
+            ...(h.abuse.domain ? [`Domain on record: ${h.abuse.domain}`] : []),
+          ],
+          filter: addrFilter(h.ip),
+          benign: "Cloud, VPN and shared hosting addresses collect reports from earlier users. A high score with many recent reports matters more than a low one.",
         });
       }
     });
@@ -321,6 +366,10 @@ export async function analyse(file: string, workDir: string, progress: Progress)
           evidence: `https://www.virustotal.com/gui/${it.kind === "ip" ? "ip-address" : "domain"}/${it.value}`,
           time: it.kind === "ip" ? firstContact.get(it.value) : undefined,
           hosts: it.kind === "ip" ? [it.value] : [],
+          flows: [...ex.flows.values()].filter((f) => (it.kind === "ip" ? f.server === it.value || f.client === it.value : f.names.has(it.value))),
+          facts: [`Verdicts: ${r.malicious} malicious, ${r.suspicious} suspicious, ${r.harmless} harmless, ${r.undetected} undetected${r.reputation !== undefined ? `; community reputation ${r.reputation}` : ""}`],
+          filter: it.kind === "ip" ? addrFilter(it.value) : `dns.qry.name==${fq(it.value)} or tls.handshake.extensions_server_name==${fq(it.value)}`,
+          benign: "One or two vendor flags on a big cloud or CDN address are usually false positives. Three or more, or a malware-specific verdict, deserve a closer look.",
         });
       }
     }
