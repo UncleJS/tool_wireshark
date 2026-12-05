@@ -5,6 +5,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark light">
   <title>Capture Analyser</title>
   <script>
     try { const t = localStorage.getItem("theme"); if (t === "light" || t === "dark") document.documentElement.dataset.theme = t; } catch (e) {}
@@ -13,59 +14,90 @@
 </head>
 <body>
   <header>
-    <a href="#" class="brand" id="home">📡 Capture Analyser</a>
+    <a href="#" class="brand" id="home"><span aria-hidden="true">📡</span> Capture Analyser</a>
     <span class="tag">Who talks to what, why, and what looks harmful</span>
-    <a id="lists-link" class="btn" href="#lists" hidden>☰ Lists</a>
-    <button id="theme" class="btn" type="button" title="Toggle light / dark">◐ Theme</button>
+    <nav aria-label="Main">
+      <a id="lists-link" class="btn" href="#lists" hidden><span aria-hidden="true">☰</span> Lists</a>
+    </nav>
+    <button id="theme" class="btn" type="button"><span aria-hidden="true">◐</span> Theme<span class="visually-hidden" id="theme-action">: switch to light</span></button>
     <button id="logout" class="btn" type="button" hidden>Log out</button>
   </header>
 
   <main>
     <section id="login-view" hidden>
       <form id="login-form" class="login">
-        <h2>Log in</h2>
+        <h1>Log in</h1>
         <label for="password">Password</label>
         <input id="password" type="password" autocomplete="current-password" required>
         <button class="btn btn-primary" type="submit">Log in</button>
-        <p id="login-error" class="error" hidden></p>
+        <p id="login-error" class="error" role="alert" hidden></p>
       </form>
     </section>
 
     <section id="list-view" hidden>
+      <h1 class="visually-hidden">Captures and reports</h1>
       <div id="drop" class="drop">
-        <p><strong>Drop a Wireshark capture here</strong> (.pcap / .pcapng)</p>
-        <p>or <label class="btn btn-primary">choose a file<input id="file" type="file" accept=".pcap,.pcapng,.cap" hidden></label></p>
-        <div id="upload-progress" hidden><progress id="bar" max="100" value="0"></progress> <span id="upload-text"></span></div>
-        <p id="upload-error" class="error" hidden></p>
+        <p><strong>Drop a Wireshark capture here</strong> (.pcap / .pcapng / .cap)</p>
+        <p>or <label class="btn btn-primary">choose a file<input id="file" class="visually-hidden" type="file" accept=".pcap,.pcapng,.cap"></label></p>
+        <div id="upload-progress" hidden>
+          <progress id="bar" max="100" value="0" aria-label="Upload progress"></progress>
+          <span id="upload-text"></span>
+          <button id="upload-cancel" class="btn" type="button">Cancel upload</button>
+        </div>
+        <p id="upload-note" class="hint" role="status"></p>
+        <p id="upload-error" class="error" role="alert" hidden></p>
       </div>
 
-      <div id="status" class="status"></div>
+      <div id="status" class="status" role="status"></div>
 
-      <h2>Reports</h2>
-      <table id="captures">
-        <thead><tr><th>#</th><th>Capture</th><th>Uploaded</th><th>Packets</th><th>Findings</th><th>Status</th><th></th></tr></thead>
-        <tbody></tbody>
-      </table>
+      <h2 id="reports-h" tabindex="-1">Reports</h2>
+      <p id="list-error" class="error" role="alert" hidden></p>
+      <div class="table-scroll">
+        <table id="captures" aria-labelledby="reports-h">
+          <thead><tr><th scope="col">#</th><th scope="col">Capture</th><th scope="col">Uploaded</th><th scope="col">Packets</th><th scope="col">Findings</th><th scope="col">Status</th><th scope="col"><span class="visually-hidden">Actions</span></th></tr></thead>
+          <tbody></tbody>
+        </table>
+      </div>
     </section>
 
     <section id="report-view" hidden>
       <div class="report-actions">
-        <button class="btn" id="back" type="button">← All reports</button>
-        <a class="btn btn-primary" id="download" href="#">⬇ Download .md</a>
-        <button class="btn" id="rerun" type="button" title="Analyse this capture again with the current rules and lists">↻ Re-run analysis</button>
+        <button class="btn" id="back" type="button"><span aria-hidden="true">←</span> All reports</button>
+        <a class="btn btn-primary" id="download" href="#"><span aria-hidden="true">⬇</span> Download .md</a>
+        <button class="btn" id="rerun" type="button" title="Analyse this capture again with the current rules and lists" aria-describedby="d-rerun"><span aria-hidden="true">↻</span> Re-run analysis</button>
+      </div>
+      <!-- Descriptions for controls that also carry a mouse tooltip (title). -->
+      <div hidden>
+        <span id="d-rerun">Analyse this capture again with the current rules and lists.</span>
+        <span id="d-mk-whitelist">Whitelist the host on this line, in all captures.</span>
+        <span id="d-mk-blacklist">Blacklist the host on this line, in all captures.</span>
+        <span id="d-mk-todo">Add this line to the to-do list.</span>
+        <span id="d-sm-any">Rows with at least one of the words.</span>
+        <span id="d-sm-all">Rows with every one of the words.</span>
+        <span id="d-sp">Search the packets in the capture file itself; runs on the server.</span>
       </div>
       <article id="report" class="markdown"></article>
     </section>
     <section id="lists-view" hidden>
-      <div class="report-actions"><a class="btn" href="#">← All reports</a></div>
+      <div class="report-actions"><a class="btn" href="#"><span aria-hidden="true">←</span> All reports</a></div>
       <article class="markdown">
-        <h1>Lists</h1>
+        <h1 id="lists-h" tabindex="-1">Lists</h1>
         <p>Whitelisted and blacklisted hosts are labelled in every report; to-dos point at one line of one report. Entries stay here when their capture is deleted; only <strong>Remove</strong> takes them away.</p>
-        <div id="lists-tabs" class="tabs" role="tablist"></div>
-        <table id="lists-table"></table>
+        <div id="lists-tabs" class="tabs" role="tablist" aria-label="Lists">
+          <button type="button" class="tab" role="tab" id="ltab-whitelist" data-kind="whitelist" aria-selected="true">Whitelist <span class="n"></span></button>
+          <button type="button" class="tab" role="tab" id="ltab-blacklist" data-kind="blacklist" aria-selected="false" tabindex="-1">Blacklist <span class="n"></span></button>
+          <button type="button" class="tab" role="tab" id="ltab-todo" data-kind="todo" aria-selected="false" tabindex="-1">To-do <span class="n"></span></button>
+        </div>
+        <div id="lists-panel" class="table-scroll" role="tabpanel" aria-labelledby="ltab-whitelist">
+          <table id="lists-table"><caption class="visually-hidden"></caption><thead></thead><tbody></tbody></table>
+        </div>
+        <p id="lists-msg" class="lists-msg" role="status"></p>
       </article>
     </section>
   </main>
+
+  <!-- Polite announcements for screen readers (upload milestones, packet search results). -->
+  <div id="sr-status" class="visually-hidden" role="status"></div>
 
   <footer>© 2026 UncleJS — Licensed under <a href="https://www.gnu.org/licenses/agpl-3.0.txt">AGPL-3.0-or-later</a></footer>
   <script type="module" src="app.js"></script>

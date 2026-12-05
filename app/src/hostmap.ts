@@ -61,9 +61,26 @@ export interface HostMap {
  *  (and the DB row) a few MB at most even for scans with tens of thousands of targets. */
 const STORED_EDGES = 5000;
 
-/** Hosts named in a high or medium finding: drawn red. */
+const isSerious = (f: Analysis["findings"][number]) => f.severity === "high" || f.severity === "medium";
+
+/** Hosts named in a high or medium finding: drawn red. Your own machine is in most findings, so it is left out
+ *  (otherwise every line from it would look suspicious). */
 export function flaggedHosts(a: Analysis): Set<string> {
-  return new Set(a.findings.filter((f) => f.severity === "high" || f.severity === "medium").flatMap((f) => f.hosts));
+  return new Set(a.findings.filter(isSerious).flatMap((f) => f.hosts).filter((ip) => ip !== a.me));
+}
+
+/** Unordered key of a host pair. */
+export const pairKey = (x: string, y: string) => (x < y ? `${x}\n${y}` : `${y}\n${x}`);
+
+/** Host pairs that a high or medium finding is about: the conversations it lists, or its two hosts. A line is drawn
+ *  red only when the conversation itself is in a finding, not because one end appears in some other finding. */
+export function flaggedPairs(a: Analysis): Set<string> {
+  const out = new Set<string>();
+  for (const f of a.findings.filter(isSerious)) {
+    for (const x of f.flows ?? []) out.add(pairKey(x.client, x.server));
+    if (f.hosts.length === 2) out.add(pairKey(f.hosts[0], f.hosts[1]));
+  }
+  return out;
 }
 
 export function groupOf(h: Host, me: string | undefined): MapGroup {
@@ -89,6 +106,7 @@ interface Acc {
 
 export function buildHostMap(a: Analysis): HostMap {
   const flagged = flaggedHosts(a);
+  const redPairs = flaggedPairs(a);
   const pairs = new Map<string, Acc>();
   for (const { flow: f, service } of a.flows) {
     const c = a.hosts.get(f.client);
@@ -100,7 +118,7 @@ export function buildHostMap(a: Analysis): HostMap {
       acc = {
         edge: {
           source: f.client, target: f.server, bytes: 0, bytesToServer: 0, bytesToClient: 0, packets: 0, flows: 0, connections: 0,
-          resets: 0, established: false, flagged: flagged.has(f.client) || flagged.has(f.server),
+          resets: 0, established: false, flagged: redPairs.has(pairKey(f.client, f.server)),
         },
         svc: new Map(), prt: new Map(), first: f.first, last: f.last,
       };

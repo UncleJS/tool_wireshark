@@ -66,6 +66,45 @@ export function push<K, V>(m: Map<K, V[]>, k: K, v: V): void {
 
 /** Minimum without spreading (spread overflows the stack on huge arrays). */
 export const minOf = (xs: number[]) => xs.reduce((a, b) => (b < a ? b : a), Infinity);
+/** Maximum without spreading. */
+export const maxOf = (xs: number[]) => xs.reduce((a, b) => (b > a ? b : a), -Infinity);
+
+const SEVERITY_RANK: Record<Severity, number> = { high: 0, medium: 1, low: 2, info: 3 };
+
+/** Findings of one kind kept on their own per capture; the rest are folded into one summary finding. Keeps the
+ *  report (and the DB row) bounded when a capture has thousands of matching conversations. */
+export const MAX_PER_KIND = 25;
+
+/**
+ * Keep the `max` most important findings of one kind (by severity, then by `weight`) and fold the rest into one
+ * finding that lists them. The summary keeps the highest severity among the folded ones, so nothing gets quieter.
+ */
+function capKind(list: Finding[], kind: string, weight: (f: Finding) => number, max = MAX_PER_KIND): Finding[] {
+  if (list.length <= max) return list;
+  const sorted = [...list].sort((a, b) => SEVERITY_RANK[a.severity] - SEVERITY_RANK[b.severity] || weight(b) - weight(a));
+  const keep = sorted.slice(0, max);
+  const rest = sorted.slice(max);
+  const sev = rest[0].severity;
+  const flows = rest.flatMap((f) => f.flows ?? []);
+  const times = rest.map((f) => f.time).filter((t): t is number => t !== undefined);
+  keep.push({
+    severity: sev,
+    source: "heuristic",
+    title: `${rest.length} more: ${kind}`,
+    detail: `${rest.length} more finding(s) of this kind, less busy than the ${max} above; they are listed in short here.`,
+    evidence: `${rest.length} more`,
+    time: times.length ? minOf(times) : undefined,
+    hosts: uniq(rest.flatMap((f) => f.hosts)).slice(0, 200),
+    // Host pairs (for the red lines on the map) come from these conversations.
+    flows: flows.slice(0, 2000),
+    facts: [`Also: ${upTo(rest.map((f) => f.title), 40)}`],
+    benign: rest[0].benign,
+  });
+  return keep;
+}
+
+/** Names under .arpa are reverse lookups (PTR) of addresses: long by design, never tunnelling. */
+const isReverseName = (name: string) => name.endsWith(".arpa");
 
 const fr = (frames: number[]) => {
   const u = [...new Set(frames)].sort((a, b) => a - b);
@@ -94,8 +133,16 @@ export function baseDomain(name: string): string {
 export function heuristics(ex: Extract, label: (ip: string) => string): Finding[] {
   const out: Finding[] = [];
   const flows = [...ex.flows.values()];
+  const flowBytes = (f: Finding) => (f.flows ?? []).reduce((a, x) => a + x.bytes, 0);
+  /** Cap the findings pushed since `start` (one kind) to MAX_PER_KIND plus one summary. */
+  const capFrom = (start: number, kind: string, weight: (f: Finding) => number = flowBytes) => {
+    const part = out.splice(start);
+    for (const f of capKind(part, kind, weight)) out.push(f);
+  };
+  let mark = 0;
 
   // 1. Plaintext credentials: one finding per client, server, server port and protocol.
+  mark = out.length;
   const credGroups = new Map<string, typeof ex.credentials>();
   for (const c of ex.credentials) push(credGroups, `${c.protocol}|${c.client}|${c.server}|${c.dport}`, c);
   for (const list of credGroups.values()) {
@@ -124,7 +171,7 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
       parts.push(`Server replied: ${[...codes].map(([k, n]) => `${k} ×${n}`).join(", ")}.`);
     }
     const times = list.map((x) => x.time).filter(Boolean);
-    const first = Math.min(...times), last = Math.max(...times);
+    const first = minOf(times), last = maxOf(times);
     parts.push(
       `${list.length} time(s)${times.length ? (formatInZone(fromEpoch(last)) !== formatInZone(fromEpoch(first)) ? `, ${formatInZone(fromEpoch(first))} to ${formatInZone(fromEpoch(last))}` : `, at ${formatInZone(fromEpoch(first))}`) : ""}.`,
     );
@@ -143,7 +190,10 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
     });
   }
 
+  capFrom(mark, "login details sent without encryption", (f) => f.evidence.length);
+
   // 2. Plain HTTP to internet hosts (data readable / changeable in transit)
+  mark = out.length;
   const httpExt = new Map<string, typeof ex.http>();
   for (const h of ex.http) if (isExternal(h.server)) push(httpExt, h.server, h);
   for (const [server, list] of httpExt) {
@@ -168,6 +218,8 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
     });
   }
 
+  capFrom(mark, "unencrypted web traffic");
+
   // 3. Port scan: one source, many ports on one target, or one port on many targets, mostly unanswered
   const bySrcDst = new Map<string, Flow[]>();
   const bySrcPort = new Map<string, Flow[]>();
@@ -179,10 +231,11 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
     push(bySrcPort, b, f);
   }
   const span = (list: Flow[]) => {
-    const a = minOf(list.map((f) => f.first)) ?? 0;
-    const b = Math.max(...list.map((f) => f.last));
+    const a = minOf(list.map((f) => f.first));
+    const b = maxOf(list.map((f) => f.last));
     return b > a ? `over ${duration(b - a)}` : "within a second";
   };
+  mark = out.length;
   for (const [k, list] of bySrcDst) {
     const failed = list.filter((f) => !f.established).length;
     if (list.length >= 15 && failed / list.length > 0.6) {
@@ -197,6 +250,7 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
         evidence: fr(list.map((f) => f.firstFrame)),
         time: minOf(list.map((f) => f.first)),
         hosts: [src, dst],
+        flows: list,
         facts: [
           `Ports tried: ${upTo(ports.map(String), 25)}`,
           `Ports that answered: ${open.length ? upTo(open.map(String), 25) : "none"}`,
@@ -207,6 +261,8 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
       });
     }
   }
+  capFrom(mark, "port scans", (f) => f.flows?.length ?? 0);
+  mark = out.length;
   for (const [k, list] of bySrcPort) {
     const failed = list.filter((f) => !f.established).length;
     if (list.length >= 15 && failed / list.length > 0.6) {
@@ -220,6 +276,7 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
         evidence: fr(list.map((f) => f.firstFrame)),
         time: minOf(list.map((f) => f.first)),
         hosts: [src],
+        flows: list,
         facts: [
           `Port ${port}: ${portMeaning("tcp", Number(port))}`,
           `Hosts tried: ${upTo(list.map((f) => f.server), 15)}`,
@@ -232,7 +289,10 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
     }
   }
 
+  capFrom(mark, "port sweeps", (f) => f.flows?.length ?? 0);
+
   // 4. Beaconing: regular, repeated connections to the same external server
+  mark = out.length;
   for (const f of flows) {
     if (!isExternal(f.server) || f.starts.length < 6) continue;
     const gaps = f.starts.slice(1).map((t, i) => t - f.starts[i]).filter((g) => g > 0.5);
@@ -261,6 +321,8 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
     }
   }
 
+  capFrom(mark, 'regular "check-in" patterns');
+
   // 5. DNS: tunnelling / random-looking names / many failures
   const dnsFacts = (qs: typeof ex.dns) => [
     `Asked by: ${tally(qs.map((q) => label(q.client)), 3)}`,
@@ -274,6 +336,7 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
     })()}`,
   ];
   const longNames = ex.dns.filter((q) => {
+    if (isReverseName(q.name)) return false;
     const first = q.name.split(".")[0];
     return q.name.length > 60 || (first.length >= 20 && entropy(first) > 3.8 && !q.name.endsWith(".local"));
   });
@@ -284,7 +347,7 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
       severity: longNames.length >= 10 ? "medium" : "low",
       source: "heuristic",
       title: "Random-looking or very long DNS names",
-      detail: `${longNames.length} lookup(s) for names like ${longNames.slice(0, 3).map((q) => `\`${q.name.slice(0, 80)}\``).join(", ")}. Data hidden in DNS (tunnelling) and malware-generated domains look like this; CDNs and anti-virus services sometimes do too.`,
+      detail: `${longNames.length} lookup(s) for names like ${longNames.slice(0, 3).map((q) => `"${q.name.slice(0, 80)}"`).join(", ")}. Data hidden in DNS (tunnelling) and malware-generated domains look like this; CDNs and anti-virus services sometimes do too.`,
       evidence: fr(longNames.map((q) => q.frame)),
       time: longNames[0].time,
       hosts: [...new Set(longNames.map((q) => q.client))],
@@ -295,6 +358,7 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
   }
   const subCount = new Map<string, Set<string>>();
   for (const q of ex.dns) {
+    if (isReverseName(q.name)) continue;
     const b = baseDomain(q.name);
     if (!subCount.has(b)) subCount.set(b, new Set());
     subCount.get(b)!.add(q.name);
@@ -322,7 +386,7 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
       severity: nx.length >= 30 ? "medium" : "low",
       source: "heuristic",
       title: `${nx.length} DNS lookups for names that don't exist`,
-      detail: `Names like ${nx.slice(0, 4).map((q) => `\`${q.name}\``).join(", ")} returned "no such domain". Malware that generates domain names produces many of these; so do typos and misconfigured software.`,
+      detail: `Names like ${nx.slice(0, 4).map((q) => `"${q.name.slice(0, 80)}"`).join(", ")} returned "no such domain". Malware that generates domain names produces many of these; so do typos and misconfigured software.`,
       evidence: fr(nx.map((q) => q.frame)),
       time: nx[0].time,
       hosts: [...new Set(nx.map((q) => q.client))],
@@ -332,39 +396,57 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
     });
   }
 
-  // 6. Unusual / suspicious ports to the internet
+  // 6. Unusual / suspicious ports to the internet: one finding per server, protocol and port (all clients together)
+  const suspicious = new Map<string, Flow[]>();
+  const uncommon = new Map<string, Flow[]>();
   for (const f of flows) {
     if (!isExternal(f.server) || (f.proto !== "tcp" && f.proto !== "udp")) continue;
-    if (SUSPICIOUS_PORTS.has(f.port)) {
-      out.push({
-        severity: "medium",
-        source: "heuristic",
-        title: `Connection on a port often used by malware (${f.proto.toUpperCase()} ${f.port})`,
-        detail: `${label(f.client)} talked to ${label(f.server)} on port ${f.port}. Ports like this are used by remote-access tools, IRC botnets or Tor. ${f.established ? "The connection was established." : "The connection did not succeed."}`,
-        evidence: fr([f.firstFrame]),
-        time: f.first,
-        hosts: [f.client, f.server],
-        flows: [f],
-        facts: [`Port ${f.port}: ${portMeaning(f.proto, f.port)}`, ...(f.protocols.size ? [`Protocols seen: ${upTo([...f.protocols], 5)}`] : [])],
-        filter: flowFilter(f),
-        benign: "Some games, VPNs, peer-to-peer apps and remote-support tools use these ports legitimately.",
-      });
-    } else if (!serviceFor(f.proto, f.port) && f.port > 1024 && f.bytes > 0 && (f.proto === "udp" || f.established)) {
-      out.push({
-        severity: "info",
-        source: "heuristic",
-        title: `Uncommon port to the internet: ${f.proto.toUpperCase()} ${f.port}`,
-        detail: `${label(f.client)} → ${label(f.server)} on port ${f.port}. Not a standard service port; many apps use custom ports, so this only matters if you don't recognise the destination.`,
-        evidence: fr([f.firstFrame]),
-        time: f.first,
-        hosts: [f.client, f.server],
-        flows: [f],
-        facts: f.protocols.size ? [`Protocols seen: ${upTo([...f.protocols], 5)}`] : [],
-        filter: flowFilter(f),
-        benign: "Games, video calls, VPNs and many cloud apps use their own ports.",
-      });
-    }
+    const k = `${f.server}|${f.proto}|${f.port}`;
+    if (SUSPICIOUS_PORTS.has(f.port)) push(suspicious, k, f);
+    else if (!serviceFor(f.proto, f.port) && f.port > 1024 && f.bytes > 0 && (f.proto === "udp" || f.established)) push(uncommon, k, f);
   }
+  const clientsOf = (list: Flow[]) => upTo(uniq(list.map((f) => label(f.client))), 3);
+  const protosOf = (list: Flow[]) => uniq(list.flatMap((f) => [...f.protocols]));
+  const groupFilter = (list: Flow[]) => (list.length === 1 ? flowFilter(list[0]) : `${addrFilter(list[0].server)} and ${list[0].proto}.port==${list[0].port}`);
+  mark = out.length;
+  for (const list of suspicious.values()) {
+    const f = list[0];
+    const ok = list.some((x) => x.established);
+    const protos = protosOf(list);
+    out.push({
+      severity: "medium",
+      source: "heuristic",
+      title: `Connection on a port often used by malware (${f.proto.toUpperCase()} ${f.port})`,
+      detail: `${clientsOf(list)} talked to ${label(f.server)} on port ${f.port}. Ports like this are used by remote-access tools, IRC botnets or Tor. ${ok ? "The connection was established." : "The connection did not succeed."}`,
+      evidence: fr(list.map((x) => x.firstFrame)),
+      time: minOf(list.map((x) => x.first)),
+      hosts: uniq([...list.map((x) => x.client), f.server]),
+      flows: list,
+      facts: [`Port ${f.port}: ${portMeaning(f.proto, f.port)}`, ...(protos.length ? [`Protocols seen: ${upTo(protos, 5)}`] : [])],
+      filter: groupFilter(list),
+      benign: "Some games, VPNs, peer-to-peer apps and remote-support tools use these ports legitimately.",
+    });
+  }
+  capFrom(mark, "connections on ports often used by malware");
+  mark = out.length;
+  for (const list of uncommon.values()) {
+    const f = list[0];
+    const protos = protosOf(list);
+    out.push({
+      severity: "info",
+      source: "heuristic",
+      title: `Uncommon port to the internet: ${f.proto.toUpperCase()} ${f.port}`,
+      detail: `${clientsOf(list)} → ${label(f.server)} on port ${f.port}. Not a standard service port; many apps use custom ports, so this only matters if you don't recognise the destination.`,
+      evidence: fr(list.map((x) => x.firstFrame)),
+      time: minOf(list.map((x) => x.first)),
+      hosts: uniq([...list.map((x) => x.client), f.server]),
+      flows: list,
+      facts: protos.length ? [`Protocols seen: ${upTo(protos, 5)}`] : [],
+      filter: groupFilter(list),
+      benign: "Games, video calls, VPNs and many cloud apps use their own ports.",
+    });
+  }
+  capFrom(mark, "uncommon ports to the internet");
 
   // 7. Failed connections
   const failedFlows = flows.filter((f) => f.proto === "tcp" && !f.established && f.starts.length > 0 && ipScope(f.server) !== "loopback");
@@ -388,7 +470,7 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
       benign: "A service that is switched off, a firewall dropping traffic, a device that left the network, or apps trying IPv6 or an old server before falling back.",
     });
   }
-  const resets = flows.filter((f) => f.resets >= 5 && ipScope(f.server) !== "loopback");
+  const resets = flows.filter((f) => f.resets >= 5 && ipScope(f.server) !== "loopback").sort((a, b) => b.resets - a.resets);
   for (const f of resets.slice(0, 5)) {
     out.push({
       severity: "info",
@@ -406,6 +488,7 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
   }
 
   // 8. Large uploads to the internet
+  mark = out.length;
   for (const f of flows) {
     if (isExternal(f.server) && f.bytesToServer > 20 * 1024 * 1024 && f.bytesToServer > f.bytesToClient * 3) {
       const secs = Math.max(1, f.last - f.first);
@@ -424,6 +507,7 @@ export function heuristics(ex: Extract, label: (ip: string) => string): Finding[
       });
     }
   }
+  capFrom(mark, "large uploads to the internet");
 
   return out;
 }

@@ -28,10 +28,15 @@ const fmtBytes = (n) => {
 };
 const css = (name) => getComputedStyle(document.documentElement).getPropertyValue(name).trim();
 
+/** The map JSON, or null when the report has none (404). Other failures throw, so a later visit tries again. */
 async function loadData(ctx) {
   if (data.has(ctx.captureId)) return data.get(ctx.captureId);
-  const res = await ctx.api(`/api/captures/${ctx.captureId}/hostmap`);
-  const json = res.ok ? indexEdges(await res.json()) : null;
+  const res = await ctx.api(`/api/captures/${ctx.captureId}/hostmap`, { signal: ctx.timed(30000) });
+  if (res.status === 404) { data.set(ctx.captureId, null); return null; }
+  if (!res.ok) throw new Error(await ctx.errorText(res, "Could not load the host map"));
+  const json = await res.json();
+  if (!json || !Array.isArray(json.nodes) || !Array.isArray(json.edges)) throw new Error("The host map data is not valid.");
+  indexEdges(json);
   data.set(ctx.captureId, json);
   return json;
 }
@@ -57,13 +62,36 @@ const maxOf = (list, f) => list.reduce((mx, x) => Math.max(mx, f(x)), 1);
 
 /** Mount the interactive map into the Host map tab panel. Returns false when there is no data (old report). */
 export async function mountHostMap(panel, ctx) {
-  const map = await loadData(ctx);
+  unmountHostMap();
+  panel.querySelector(".hm-load-error")?.remove();
+  let map;
+  try {
+    map = await loadData(ctx);
+  } catch (err) {
+    // Left the report: nothing to show. Otherwise say what failed and offer to try again.
+    if (err?.name !== "AbortError" && panel.isConnected) {
+      const box = document.createElement("div");
+      box.className = "hm-hint hm-load-error";
+      box.setAttribute("role", "alert");
+      const p = document.createElement("p");
+      p.textContent = `${err?.name === "TimeoutError" ? "Loading the host map took too long." : err instanceof TypeError ? "Could not load the host map (network error)." : err?.message || "Could not load the host map."} The static diagram is below.`;
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "btn";
+      retry.textContent = "Try again";
+      retry.addEventListener("click", () => ctx.retry());
+      box.append(p, retry);
+      panel.querySelector("h2")?.after(box);
+      await ctx.runMermaid(panel.querySelectorAll(".mermaid"));
+    }
+    throw err;
+  }
   if (!panel.isConnected) return false; // the report was re-rendered meanwhile; the newer mount wins
   const statics = [...panel.querySelectorAll(".mermaid")];
   if (!map) {
     const hint = document.createElement("p");
     hint.className = "hm-hint";
-    hint.textContent = "This report was made before the interactive host map existed. Use ↻ Re-run analysis to get it; the static diagram is below.";
+    hint.textContent = "This report was made before the interactive host map existed. Use Re-run analysis to get it; the static diagram is below.";
     panel.querySelector("h2")?.after(hint);
     await ctx.runMermaid(statics);
     mounted = null;
@@ -78,13 +106,29 @@ export async function mountHostMap(panel, ctx) {
   for (const n of [...panel.childNodes]) if (n !== h2) staticBox.append(n);
   const root = document.createElement("div");
   root.className = "hm";
-  root.innerHTML = toolbarHtml(map, state) + `<div class="hm-body"><div class="hm-stage"><div class="hm-canvas"></div></div><aside class="hm-side"></aside></div><p class="hm-status"></p>`;
+  root.innerHTML = toolbarHtml(map, state, ctx.escapeHtml) + `<div class="hm-body"><div class="hm-stage"><div class="hm-canvas"></div></div><aside class="hm-side" aria-label="Host map details"></aside></div><p class="hm-status" role="status"></p>`;
   panel.append(root);
   root.querySelector(".hm-stage").append(staticBox);
-  mounted = { ctx, root, state, map, staticBox, cy: null, visibleKey: "", staticDone: false, seq: 0 };
+  mounted = { ctx, root, state, map, staticBox, cy: null, visibleKey: "", seq: 0 };
   bindToolbar(mounted);
   await render(mounted);
   return true;
+}
+
+/** Leave the map: free Cytoscape (and stop a render still loading it). */
+export function unmountHostMap() {
+  const m = mounted;
+  if (!m) return;
+  m.seq++;
+  m.cy?.destroy();
+  m.cy = null;
+  mounted = null;
+}
+
+/** The theme changed: recolour the graph (Sankey and Matrix follow the CSS variables on their own). */
+export function restyleHostMap() {
+  const m = mounted;
+  if (m?.cy && m.root.isConnected) m.cy.style().fromJson(cyStyle()).update();
 }
 
 /** Marks or the mark filter changed: restyle, or re-render if the visible hosts changed. */
@@ -97,40 +141,65 @@ export function refreshHostMap() {
   if (m.state.selected) showSide(m, m.state.selected);
 }
 
-/** Select a host on the map (used when a to-do saved from the map is opened from the Lists page). */
-export function selectHost(ip) {
+/** Select a host on the map (a peer link, Find host, or a to-do saved from the map opened from the Lists page).
+ *  moveFocus puts keyboard focus on the details panel heading. */
+export function selectHost(ip, moveFocus = false) {
   const m = mounted;
   if (!m || !m.map.nodes.some((n) => n.ip === ip)) return;
   m.state.selected = { type: "node", ip };
   showSide(m, m.state.selected);
+  if (moveFocus) m.root.querySelector(".hm-side h3")?.focus({ preventScroll: true });
   const n = m.cy?.$id(ip);
-  if (n?.length) { m.cy.$(":selected").unselect(); n.select(); m.cy.animate({ center: { eles: n }, zoom: Math.max(m.cy.zoom(), 1) }, { duration: 300 }); }
+  if (!n?.length) return;
+  m.cy.$(":selected").unselect();
+  n.select();
+  const zoom = Math.max(m.cy.zoom(), 1);
+  if (m.ctx.reduceMotion()) { m.cy.zoom(zoom); m.cy.center(n); }
+  else m.cy.animate({ center: { eles: n }, zoom }, { duration: 300 });
 }
 
 // ---------------------------------------------------------------- toolbar and filters
-function toolbarHtml(map, s) {
+function toolbarHtml(map, s, esc) {
   const svc = new Map();
   for (const e of map.edges) for (const x of e.services) svc.set(x, (svc.get(x) ?? 0) + (x === e.services[0] ? e.bytes : 0));
   const services = [...svc].sort((a, b) => b[1] - a[1]).map(([x]) => x);
-  const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
   return `<div class="hm-bar">
     <div class="hm-views" role="group" aria-label="Map view">${VIEWS.map(([v, l]) => `<button type="button" class="hm-view" data-view="${v}" aria-pressed="${s.view === v}">${l}</button>`).join("")}</div>
     <div class="hm-filters">
       ${GROUPS.slice(1).map(([g, l]) => `<label class="hm-chk"><input type="checkbox" data-group="${g}"${s.groups.has(g) ? " checked" : ""}> ${l}</label>`).join("")}
       <label class="hm-chk"><input type="checkbox" class="hm-threats"${s.threats ? " checked" : ""}> Threats only</label>
       <label>Service <select class="hm-service"><option value="">All</option>${services.map((x) => `<option${x === s.service ? " selected" : ""}>${esc(x)}</option>`).join("")}</select></label>
-      <label title="Hide hosts that sent and received less than this in total">Hide hosts under <input type="range" class="hm-min" min="0" max="${map.steps.length - 1}" step="1" value="${s.min}"> <span class="hm-min-val"></span></label>
-      <input type="search" class="hm-find" placeholder="Find host: name, IP or owner" aria-label="Find host" value="${esc(s.find)}">
-      <button type="button" class="hm-fit" title="Fit the map to the window">Fit</button>
-      <button type="button" class="hm-reset" title="Clear the filters and lay the map out again">Reset</button>
+      <label title="Hide hosts that sent and received less than this in total">Hide hosts under <input type="range" class="hm-min" min="0" max="${map.steps.length - 1}" step="1" value="${s.min}" aria-describedby="hm-d-min"> <span class="hm-min-val"></span></label>
+      <input type="search" class="hm-find" placeholder="Find host: name, IP or owner" aria-label="Find host" aria-describedby="hm-d-find" value="${esc(s.find)}">
+      <button type="button" class="hm-fit" title="Fit the map to the window" aria-describedby="hm-d-fit">Fit</button>
+      <button type="button" class="hm-reset" title="Clear the filters and lay the map out again" aria-describedby="hm-d-reset">Reset</button>
+    </div>
+    <div hidden>
+      <span id="hm-d-min">Hosts that sent and received less than this in total are hidden.</span>
+      <span id="hm-d-find">Matching hosts are highlighted; Enter selects the first one.</span>
+      <span id="hm-d-fit">Fit the map to the window.</span>
+      <span id="hm-d-reset">Clear the filters and lay the map out again.</span>
     </div>
   </div>`;
 }
 
+const showMin = (m) => (m.root.querySelector(".hm-min-val").textContent = m.map.steps[m.state.min] ? fmtBytes(m.map.steps[m.state.min]) : "show all");
+
+/** Put the toolbar controls in line with the state (after Reset), without rebuilding them. */
+function syncToolbar(m) {
+  const { root, state } = m;
+  root.querySelectorAll(".hm-view").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.view === state.view)));
+  root.querySelectorAll("input[data-group]").forEach((c) => (c.checked = state.groups.has(c.dataset.group)));
+  root.querySelector(".hm-threats").checked = state.threats;
+  root.querySelector(".hm-service").value = state.service;
+  root.querySelector(".hm-min").value = String(state.min);
+  root.querySelector(".hm-find").value = state.find;
+  showMin(m);
+}
+
 function bindToolbar(m) {
   const { root, state } = m;
-  const minVal = () => (root.querySelector(".hm-min-val").textContent = m.map.steps[state.min] ? fmtBytes(m.map.steps[state.min]) : "show all");
-  minVal();
+  showMin(m);
   root.querySelector(".hm-views").addEventListener("click", (e) => {
     const b = e.target.closest(".hm-view");
     if (!b) return;
@@ -147,21 +216,32 @@ function bindToolbar(m) {
     else return;
     render(m);
   });
-  root.querySelector(".hm-min").addEventListener("input", (e) => { state.min = Number(e.target.value); minVal(); });
+  root.querySelector(".hm-min").addEventListener("input", (e) => { state.min = Number(e.target.value); showMin(m); });
   let timer;
-  root.querySelector(".hm-find").addEventListener("input", (e) => {
+  const find = root.querySelector(".hm-find");
+  find.addEventListener("input", () => {
     clearTimeout(timer);
-    timer = setTimeout(() => { state.find = e.target.value; highlight(m); }, 150);
+    timer = setTimeout(() => { state.find = find.value; highlight(m); }, 150);
   });
-  root.querySelector(".hm-fit").onclick = () => m.cy?.fit(undefined, 30);
-  root.querySelector(".hm-reset").onclick = () => {
+  // Enter selects the first visible host that matches.
+  find.addEventListener("keydown", (e) => {
+    if (e.key !== "Enter") return;
+    e.preventDefault();
+    clearTimeout(timer);
+    state.find = find.value;
+    highlight(m);
+    if (!state.find.trim()) return;
+    const hit = visible(m).nodes.find((n) => matches(m, n) === true);
+    if (hit) { selectHost(hit.ip); m.ctx.announce(`Selected ${hit.name}.`); }
+    else m.ctx.announce("No host on the map matches.");
+  });
+  root.querySelector(".hm-fit").addEventListener("click", () => m.cy?.fit(undefined, 30));
+  root.querySelector(".hm-reset").addEventListener("click", () => {
     const fresh = initialState(m.map);
     Object.assign(state, { ...fresh, view: state.view });
-    const bar = root.querySelector(".hm-bar");
-    bar.outerHTML = toolbarHtml(m.map, state);
-    bindToolbar(m);
+    syncToolbar(m);
     render(m);
-  };
+  });
 }
 
 /** Hosts and host pairs that pass the filters, plus a key that changes when that set changes. */
@@ -230,21 +310,26 @@ async function render(m) {
   m.cy = null;
   canvas.replaceChildren();
   canvas.onclick = null;
+  canvas.onkeydown = null;
+  canvas.removeAttribute("role");
+  canvas.removeAttribute("aria-label");
   canvas.className = `hm-canvas hm-${m.state.view}`;
   const isStatic = m.state.view === "static";
   canvas.hidden = isStatic;
   m.staticBox.hidden = !isStatic;
-  m.root.querySelector(".hm-filters").classList.toggle("hm-off", isStatic);
+  // The filters do not apply to the static diagrams: take them out of use (and out of the tab order).
+  m.root.querySelector(".hm-filters").inert = isStatic;
   const total = m.map.nodes.length;
-  m.root.querySelector(".hm-status").textContent = isStatic
+  const statusText = isStatic
     ? "The diagrams as saved in the downloaded .md file; the filters do not apply to them."
     : `Showing ${vis.nodes.length} of ${m.map.totals.hosts} hosts and ${vis.edges.length} of ${m.map.totals.edges} host pairs.` +
       (vis.capped ? ` At most ${MAX_DRAW} hosts are drawn at once; ${vis.capped} less busy ones are left out.` : "") +
       (m.map.truncated ? ` The ${m.map.truncated} least busy pairs were not stored.` : "") +
       (vis.nodes.length < total ? " Change the filters or the traffic threshold to see more." : "");
-  if (isStatic) {
-    if (!m.staticDone) { m.staticDone = true; await m.ctx.runMermaid([...m.staticBox.querySelectorAll(".mermaid")]); }
-  } else if (!vis.edges.length) canvas.innerHTML = `<p class="hm-empty">Nothing matches the filters.</p>`;
+  const status = m.root.querySelector(".hm-status");
+  if (status.textContent !== statusText) status.textContent = statusText;
+  if (isStatic) await m.ctx.runMermaid(m.staticBox.querySelectorAll(".mermaid")); // only diagrams not drawn yet
+  else if (!vis.edges.length) canvas.innerHTML = `<p class="hm-empty">Nothing matches the filters.</p>`;
   else if (m.state.view === "sankey") drawSankey(m, canvas, vis);
   else if (m.state.view === "matrix") drawMatrix(m, canvas, vis);
   else if (!(await drawGraph(m, canvas, vis, seq))) return;
@@ -308,7 +393,6 @@ async function drawGraph(m, canvas, vis, seq) {
   const layout = radial
     ? { name: "concentric", concentric: (n) => ring[m.nodeBy.get(n.id())?.group] ?? 1, levelWidth: () => 1, minNodeSpacing: 18, animate: false, padding: 30 }
     : { name: "preset", positions: blockPositions(nodes), animate: false, fit: true, padding: 30 };
-  const color = { text: css("--text"), bg: css("--bg"), panel: css("--panel-2"), border: css("--border"), muted: css("--muted"), accent: css("--accent"), ok: css("--ok"), info: css("--info"), high: css("--high"), medium: css("--medium") };
   m.cy = cytoscapeLib({
     container: canvas,
     elements: els,
@@ -316,7 +400,25 @@ async function drawGraph(m, canvas, vis, seq) {
     minZoom: 0.05,
     maxZoom: 4,
     layout,
-    style: [
+    style: cyStyle(),
+  });
+  // The drawing is a picture to screen readers; Sankey, Matrix and Find host reach the hosts by keyboard.
+  canvas.setAttribute("role", "img");
+  canvas.setAttribute("aria-label", `${radial ? "Radial" : "Graph"} host map: ${vis.nodes.length} hosts and ${vis.edges.length} host pairs. Use Find host, or the Sankey or Matrix view, to pick a host with the keyboard.`);
+  m.cy.on("tap", "node[ip]", (e) => { m.state.selected = { type: "node", ip: e.target.id() }; showSide(m, m.state.selected); });
+  m.cy.on("tap", "edge", (e) => { m.state.selected = { type: "edge", index: e.target.data("edge") }; showSide(m, m.state.selected); });
+  m.cy.on("tap", (e) => { if (e.target === m.cy) { m.state.selected = null; showSide(m, null); } });
+  m.cy.on("mouseover", "edge", (e) => e.target.addClass("hover"));
+  m.cy.on("mouseout", "edge", (e) => e.target.removeClass("hover"));
+  const sel = m.state.selected;
+  if (sel?.type === "node") m.cy.$id(sel.ip).select();
+  return true;
+}
+
+/** Cytoscape style from the current theme's CSS variables (used again when the theme changes). */
+function cyStyle() {
+  const color = { text: css("--text"), bg: css("--bg"), panel: css("--panel-2"), border: css("--border"), muted: css("--muted"), accent: css("--accent"), ok: css("--ok"), info: css("--info"), high: css("--high"), medium: css("--medium") };
+  return [
       { selector: "node", style: { label: "data(label)", "text-wrap": "wrap", "font-size": 10, "min-zoomed-font-size": 5, color: color.text, "text-valign": "bottom", "text-margin-y": 4, "text-outline-color": color.bg, "text-outline-width": 2, width: "data(size)", height: "data(size)", "background-color": color.info, "border-width": 1, "border-color": color.border } },
       { selector: "node.you", style: { "background-color": color.accent, shape: "round-rectangle" } },
       { selector: "node.lan", style: { "background-color": color.ok } },
@@ -332,16 +434,7 @@ async function drawGraph(m, canvas, vis, seq) {
       { selector: "edge.labelled, edge:selected, edge.hover", style: { label: "data(label)", "font-size": 9, color: color.text, "text-outline-color": color.bg, "text-outline-width": 2, "text-rotation": "autorotate" } },
       { selector: "edge.threat", style: { "line-color": color.high, "target-arrow-color": color.high, opacity: 0.9 } },
       { selector: "edge:selected", style: { "line-color": color.accent, "target-arrow-color": color.accent, opacity: 1 } },
-    ],
-  });
-  m.cy.on("tap", "node[ip]", (e) => { m.state.selected = { type: "node", ip: e.target.id() }; showSide(m, m.state.selected); });
-  m.cy.on("tap", "edge", (e) => { m.state.selected = { type: "edge", index: e.target.data("edge") }; showSide(m, m.state.selected); });
-  m.cy.on("tap", (e) => { if (e.target === m.cy) { m.state.selected = null; showSide(m, null); } });
-  m.cy.on("mouseover", "edge", (e) => e.target.addClass("hover"));
-  m.cy.on("mouseout", "edge", (e) => e.target.removeClass("hover"));
-  const sel = m.state.selected;
-  if (sel?.type === "node") m.cy.$id(sel.ip).select();
-  return true;
+  ];
 }
 
 // ---------------------------------------------------------------- Sankey (SVG): client → service → destination
@@ -406,6 +499,8 @@ function drawSankey(m, canvas, vis) {
   svg.setAttribute("viewBox", `0 0 ${W} ${H}`);
   svg.setAttribute("width", "100%");
   svg.setAttribute("class", "hm-sankey");
+  svg.setAttribute("role", "group");
+  svg.setAttribute("aria-label", "Sankey diagram: hosts that started conversations, their main service, and the destinations");
   const el = (tag, attrs, parent = svg) => { const x = document.createElementNS(svgNs, tag); for (const [a, v] of Object.entries(attrs)) x.setAttribute(a, v); parent.append(x); return x; };
   const tip = (x, text) => { el("title", {}, x).textContent = text; };
   // Links: order the ends by the other side's position so bands do not cross inside a node.
@@ -429,7 +524,13 @@ function drawSankey(m, canvas, vis) {
       const ip = [...n.hosts][0];
       g.dataset.hmIp = ip;
       g.classList.add("hm-click");
-      g.addEventListener("click", () => { m.state.selected = { type: "node", ip }; showSide(m, m.state.selected); });
+      // A single host: a keyboard-usable button that opens its details.
+      g.setAttribute("tabindex", "0");
+      g.setAttribute("role", "button");
+      g.setAttribute("aria-label", `${n.name}: ${fmtBytes(n.value)}`);
+      const pick = () => { m.state.selected = { type: "node", ip }; showSide(m, m.state.selected); };
+      g.addEventListener("click", pick);
+      g.addEventListener("keydown", (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); pick(); } });
     }
   }
   canvas.append(svg);
@@ -446,18 +547,19 @@ function drawMatrix(m, canvas, vis) {
   const rows = rowsAll.slice(0, MATRIX_MAX), cols = colsAll.slice(0, MATRIX_MAX);
   const cell = new Map(vis.edges.map((e) => [`${e.source}\n${e.target}`, e]));
   const max = maxOf(vis.edges, (e) => e.bytes);
-  const esc = (t) => String(t).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  const esc = m.ctx.escapeHtml;
   const name = (ip) => { const n = m.nodeBy.get(ip); return n.name === ip ? ip : `${n.name} (${ip})`; };
-  let html = `<div class="hm-matrix-wrap"><table class="hm-matrix"><thead><tr><th class="hm-corner">From ↓ / To →</th>`;
-  html += cols.map((ip) => `<th class="hm-col${m.nodeBy.get(ip).flagged ? " threat" : ""}" data-hm-ip="${esc(ip)}" title="${esc(name(ip))}"><span>${esc(m.nodeBy.get(ip).name.slice(0, 28))}</span></th>`).join("");
+  let html = `<div class="hm-matrix-wrap"><table class="hm-matrix" aria-label="Host matrix: rows started the conversations, columns are the hosts they talked to"><thead><tr><th class="hm-corner">From <span aria-hidden="true">↓</span> / To <span aria-hidden="true">→</span></th>`;
+  html += cols.map((ip) => `<th scope="col" class="hm-col${m.nodeBy.get(ip).flagged ? " threat" : ""}" data-hm-ip="${esc(ip)}"><button type="button" title="${esc(name(ip))}" aria-label="${esc(name(ip))}"><span>${esc(m.nodeBy.get(ip).name.slice(0, 28))}</span></button></th>`).join("");
   html += `</tr></thead><tbody>`;
   for (const r of rows) {
-    html += `<tr><th class="hm-row${m.nodeBy.get(r).flagged ? " threat" : ""}" data-hm-ip="${esc(r)}" title="${esc(name(r))}">${esc(m.nodeBy.get(r).name.slice(0, 32))}</th>`;
+    html += `<tr><th scope="row" class="hm-row${m.nodeBy.get(r).flagged ? " threat" : ""}" data-hm-ip="${esc(r)}"><button type="button" title="${esc(name(r))}" aria-label="${esc(name(r))}">${esc(m.nodeBy.get(r).name.slice(0, 32))}</button></th>`;
     for (const c of cols) {
       const e = cell.get(`${r}\n${c}`);
       if (!e) { html += `<td></td>`; continue; }
       const pct = Math.round(15 + 85 * (Math.log10(e.bytes + 1) / Math.log10(max + 1)));
-      html += `<td class="hm-cell${e.flagged ? " threat" : ""}" style="--hm-v:${pct}%" data-edge="${e.i}" title="${esc(`${name(r)} → ${name(c)}: ${e.services.join(", ")} · ${fmtBytes(e.bytes)}`)}"></td>`;
+      const tip = `${name(r)} to ${name(c)}: ${e.services.join(", ")} · ${fmtBytes(e.bytes)}${e.flagged ? " (threat)" : ""}`;
+      html += `<td class="hm-cell${e.flagged ? " threat" : ""}" data-v="${pct}" data-edge="${e.i}"><button type="button" title="${esc(tip)}" aria-label="${esc(tip)}"></button></td>`;
     }
     html += `</tr>`;
   }
@@ -465,6 +567,8 @@ function drawMatrix(m, canvas, vis) {
   const cut = rowsAll.length > rows.length || colsAll.length > cols.length;
   html += `<p class="hm-note">Rows: hosts that started conversations. Columns: hosts they talked to. Darker cells carried more data; red outlines are part of a threat finding. Click a cell for the details, or a name for the host.${cut ? ` Showing the busiest ${rows.length} of ${rowsAll.length} rows and ${cols.length} of ${colsAll.length} columns.` : ""}</p>`;
   canvas.innerHTML = html;
+  // Cell shade as a custom property (no style attributes in the markup).
+  for (const td of canvas.querySelectorAll("td[data-v]")) td.style.setProperty("--hm-v", `${td.dataset.v}%`);
   canvas.onclick = (e) => {
     const td = e.target.closest("td[data-edge]");
     const th = e.target.closest("[data-hm-ip]");
@@ -476,8 +580,23 @@ function drawMatrix(m, canvas, vis) {
 }
 
 // ---------------------------------------------------------------- side panel
+/** Selector for a focused control in the side panel, so focus survives a rebuild. */
+function sideControl(el) {
+  if (el.matches(".hm-mark")) return `.hm-mark[data-kind="${el.dataset.kind}"]`;
+  if (el.matches(".hm-link-btn")) return `.hm-link-btn[data-ip="${CSS.escape(el.dataset.ip)}"]`;
+  if (el.matches(".hm-find-report")) return ".hm-find-report";
+  return "h3";
+}
+
 function showSide(m, sel) {
   const side = m.root.querySelector(".hm-side");
+  const act = side.contains(document.activeElement) ? sideControl(document.activeElement) : null;
+  fillSide(m, side, sel);
+  // Focus was in the panel: back to the same control, or to the heading when that control is gone.
+  if (act && !side.contains(document.activeElement)) (side.querySelector(act) ?? side.querySelector("h3"))?.focus({ preventScroll: true });
+}
+
+function fillSide(m, side, sel) {
   const esc = m.ctx.escapeHtml;
   if (!sel) {
     side.innerHTML = `<p class="hm-muted">Click a host or a line for details. Scroll to zoom and drag to move. Colours: <span class="hm-key you">your machine</span> <span class="hm-key lan">local</span> <span class="hm-key internet">internet</span> <span class="hm-key other">multicast</span> <span class="hm-key threat">threat</span>. A double ring is whitelisted and a dashed ring is blacklisted.</p>`;
@@ -485,55 +604,56 @@ function showSide(m, sel) {
   }
   if (sel.type === "edge") {
     const e = m.map.edges[sel.index];
-    if (!e) return showSide(m, null);
+    if (!e) return fillSide(m, side, null);
     const a = m.nodeBy.get(e.source), b = m.nodeBy.get(e.target);
-    side.innerHTML = `<h3>${esc(a.name)} → ${esc(b.name)}</h3>${e.flagged ? `<p class="hm-threat-note">⚠ Part of a threat finding.</p>` : ""}
+    side.innerHTML = `<h3 tabindex="-1">${esc(a.name)} <span aria-hidden="true">→</span><span class="visually-hidden">to</span> ${esc(b.name)}</h3>${e.flagged ? `<p class="hm-threat-note"><span aria-hidden="true">⚠</span> Part of a threat finding.</p>` : ""}
       <dl class="hm-dl">
         <dt>From</dt><dd><button type="button" class="hm-link-btn" data-ip="${esc(a.ip)}">${esc(a.ip)}</button></dd>
         <dt>To</dt><dd><button type="button" class="hm-link-btn" data-ip="${esc(b.ip)}">${esc(b.ip)}</button></dd>
         <dt>Services</dt><dd>${esc(e.services.join(", "))}</dd>
         <dt>Ports</dt><dd>${esc(e.ports.slice(0, 12).join(", "))}${e.ports.length > 12 ? ` +${e.ports.length - 12}` : ""}</dd>
         <dt>Data</dt><dd>${fmtBytes(e.bytes)} (sent ${fmtBytes(e.bytesToServer)}, received ${fmtBytes(e.bytesToClient)})</dd>
-        <dt>Packets</dt><dd>${e.packets}</dd>
-        <dt>Connections</dt><dd>${e.connections}${e.resets ? `, ${e.resets} reset(s)` : ""}${!e.established && e.ports.some((p) => p.startsWith("tcp")) ? ", never connected" : ""}</dd>
+        <dt>Packets</dt><dd>${Number(e.packets) || 0}</dd>
+        <dt>Connections</dt><dd>${Number(e.connections) || 0}${e.resets ? `, ${Number(e.resets) || 0} reset(s)` : ""}${!e.established && e.ports.some((p) => p.startsWith("tcp")) ? ", never connected" : ""}</dd>
         <dt>First seen</dt><dd>${esc(m.ctx.localTime(e.first_UTC))}</dd>
         <dt>Last seen</dt><dd>${esc(m.ctx.localTime(e.last_UTC))}</dd>
       </dl>
       <div class="hm-actions"><button type="button" class="btn hm-find-report" data-q="${esc(`${a.ip} ${b.ip}`)}" data-all="1">Find in report</button></div>`;
   } else {
     const n = m.nodeBy.get(sel.ip);
-    if (!n) return showSide(m, null);
+    if (!n) return fillSide(m, side, null);
     const peers = m.map.edges.filter((e) => e.source === n.ip || e.target === n.ip).slice(0, 12);
     const mk = m.ctx.hostMark(n.ip);
     const todo = m.ctx.todoFor(n.ip);
     const group = Object.fromEntries(GROUPS)[n.group];
-    side.innerHTML = `<h3>${esc(n.name)}</h3>${n.flagged ? `<p class="hm-threat-note">⚠ Named in a threat finding; see the Threats tab.</p>` : ""}
+    const peerCount = Number(n.peers) || 0;
+    side.innerHTML = `<h3 tabindex="-1">${esc(n.name)}</h3>${n.flagged ? `<p class="hm-threat-note"><span aria-hidden="true">⚠</span> Named in a threat finding; see the Threats tab.</p>` : ""}
       <dl class="hm-dl">
         <dt>IP</dt><dd>${esc(n.ip)}</dd>
         ${n.names.length ? `<dt>Names</dt><dd>${esc(n.names.join(", "))}</dd>` : ""}
         <dt>Where</dt><dd>${esc(group)}${n.country ? ` · ${esc(n.country)}` : ""}</dd>
         ${n.owner ? `<dt>Owner</dt><dd>${esc(n.owner)}</dd>` : ""}
-        <dt>Data</dt><dd>${fmtBytes(n.bytes)} with ${n.peers} peer${n.peers === 1 ? "" : "s"}</dd>
+        <dt>Data</dt><dd>${fmtBytes(n.bytes)} with ${peerCount} peer${peerCount === 1 ? "" : "s"}</dd>
         ${n.blocklists.length ? `<dt>Blocklists</dt><dd class="hm-bad">${esc(n.blocklists.join(", "))}</dd>` : ""}
         ${n.noDns && n.group === "internet" ? `<dt>DNS</dt><dd>Contacted without a DNS lookup</dd>` : ""}
         ${mk ? `<dt>List</dt><dd>${mk.kind === "whitelist" ? "Whitelisted" : "Blacklisted"}${mk.note ? `: ${esc(mk.note)}` : ""}</dd>` : ""}
       </dl>
       <div class="hm-actions">
-        <button type="button" class="mk hm-mark${mk?.kind === "whitelist" ? " on" : ""}" data-kind="whitelist" aria-pressed="${mk?.kind === "whitelist"}">✓ White</button>
-        <button type="button" class="mk hm-mark${mk?.kind === "blacklist" ? " on" : ""}" data-kind="blacklist" aria-pressed="${mk?.kind === "blacklist"}">⛔ Black</button>
-        <button type="button" class="mk hm-mark${todo ? " on" : ""}" data-kind="todo" aria-pressed="${!!todo}">${todo?.done_UTC ? "☑" : "☐"} To-do</button>
+        <button type="button" class="mk hm-mark${mk?.kind === "whitelist" ? " on" : ""}" data-kind="whitelist" aria-pressed="${mk?.kind === "whitelist"}"><span aria-hidden="true">✓</span> White</button>
+        <button type="button" class="mk hm-mark${mk?.kind === "blacklist" ? " on" : ""}" data-kind="blacklist" aria-pressed="${mk?.kind === "blacklist"}"><span aria-hidden="true">⛔</span> Black</button>
+        <button type="button" class="mk hm-mark${todo ? " on" : ""}" data-kind="todo" aria-pressed="${!!todo}"><span aria-hidden="true">${todo?.done_UTC ? "☑" : "☐"}</span> To-do</button>
         <button type="button" class="btn hm-find-report" data-q="${esc(n.ip)}">Find in report</button>
       </div>
-      <p class="hm-err error" hidden></p>
+      <p class="hm-err error" role="alert" hidden></p>
       ${peers.length ? `<h4>Talks with</h4><ul class="hm-peers">${peers.map((e) => {
         const other = m.nodeBy.get(e.source === n.ip ? e.target : e.source);
-        return `<li><button type="button" class="hm-link-btn" data-ip="${esc(other.ip)}">${e.source === n.ip ? "→" : "←"} ${esc(other.name)}</button> <span class="hm-muted">${esc(e.services.slice(0, 2).join(", "))} · ${fmtBytes(e.bytes)}</span></li>`;
+        return `<li><button type="button" class="hm-link-btn" data-ip="${esc(other.ip)}">${e.source === n.ip ? '<span aria-hidden="true">→</span><span class="visually-hidden">to</span>' : '<span aria-hidden="true">←</span><span class="visually-hidden">from</span>'} ${esc(other.name)}</button> <span class="hm-muted">${esc(e.services.slice(0, 2).join(", "))} · ${fmtBytes(e.bytes)}</span></li>`;
       }).join("")}</ul>` : ""}`;
   }
   side.onclick = async (ev) => {
     const b = ev.target.closest("button");
     if (!b) return;
-    if (b.classList.contains("hm-link-btn")) return selectHost(b.dataset.ip);
+    if (b.classList.contains("hm-link-btn")) return selectHost(b.dataset.ip, true);
     if (b.classList.contains("hm-find-report")) return m.ctx.findInReport(b.dataset.q, !!b.dataset.all);
     if (!b.classList.contains("hm-mark")) return;
     const n = m.nodeBy.get(sel.ip);
@@ -542,6 +662,7 @@ function showSide(m, sel) {
     if (existing && !b.classList.contains("armed")) {
       b.classList.add("armed");
       b.textContent = "Remove?";
+      m.ctx.announce("Press again within 5 seconds to remove the mark.");
       setTimeout(() => { if (b.isConnected) showSide(m, m.state.selected); }, 5000);
       return;
     }

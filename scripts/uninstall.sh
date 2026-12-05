@@ -11,6 +11,9 @@ dangling labelled images and the Podman secrets of tool_wireshark.
   --remove-quadlets  also remove the units from $UNIT_DIR
 Without the flags, the volumes and the Quadlet units are kept.
 Base images still used by another container are kept.
+The throwaway test stack (wireshark-test*, see scripts/test.sh) follows the same rules: its
+containers, pod, images (incl. wireshark-app-e2e) and secrets are always removed; its volumes
+only with --purge and its units only with --remove-quadlets.
 USAGE
 }
 PURGE=0; RMQ=0
@@ -30,6 +33,30 @@ log "Removing pod and containers"
 podman pod rm -f "$POD" >/dev/null 2>&1 || true
 for c in "${CONTAINERS[@]}"; do podman rm -f "$c" >/dev/null 2>&1 || true; done
 ids=$(podman ps -aq --filter "label=$LABEL"); [ -z "$ids" ] || podman rm -f $ids >/dev/null 2>&1 || true
+
+log "Removing the test stack (wireshark-test*; runner and e2e images before the production images)"
+for s in "${TEST_SERVICES[@]}"; do systemctl --user stop "$s" 2>/dev/null || true; done
+systemctl --user stop 'wireshark-test-runner@*.service' 2>/dev/null || true
+systemctl --user reset-failed "${TEST_SERVICES[@]}" 'wireshark-test-runner@*.service' 2>/dev/null || true
+podman pod rm -f "$TEST_POD" >/dev/null 2>&1 || true
+ids=$(podman ps -aq --filter "label=$TEST_LABEL"); [ -z "$ids" ] || podman rm -f $ids >/dev/null 2>&1 || true
+for img in "${TEST_IMAGES[@]}"; do podman rmi -f "$img" >/dev/null 2>&1 || true; done
+ids=$(podman images -aq --filter "label=$TEST_LABEL" | sort -u); [ -z "$ids" ] || podman rmi -f $ids >/dev/null 2>&1 || true
+for s in "${TEST_SECRETS[@]}"; do podman secret rm "$s" >/dev/null 2>&1 || true; done
+if [ "$PURGE" = 1 ]; then
+  for v in "${TEST_VOLUMES[@]}"; do podman volume rm -f "$v" >/dev/null 2>&1 || true; done
+  log "Test volumes removed"
+else
+  log "Kept test volumes ${TEST_VOLUMES[*]} (use --purge to remove their data)"
+fi
+if [ "$RMQ" = 1 ]; then
+  for u in "${TEST_UNITS[@]}"; do rm -f "$UNIT_DIR/$u"; done
+  systemctl --user daemon-reload
+  systemctl --user reset-failed "${TEST_SERVICES[@]}" 'wireshark-test-runner@*.service' 2>/dev/null || true
+  log "Test Quadlet units removed"
+else
+  log "Kept test Quadlet units in $UNIT_DIR (use --remove-quadlets to remove)"
+fi
 
 log "Removing images and build cache"
 for _ in 1 2 3; do
