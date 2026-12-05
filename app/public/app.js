@@ -471,14 +471,111 @@ function filterBar() {
   return bar;
 }
 
+// ---------------------------------------------------------------- word / IP search
+// In the report (default): rows whose text has any / all of the terms, case-insensitive. An IP address term
+// matches only that whole address (10.0.0.1 does not match 10.0.0.15). "Search raw packets" asks the server
+// to run the same terms over the capture file itself.
+const search = { q: "", terms: [], mode: localStorage.getItem("searchMode") === "all" ? "all" : "any" };
+
+function termTest(t) {
+  const esc = t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(t)) return new RegExp(`(?<![\\d.])${esc}(?![\\d.])`, "i");
+  if (t.includes(":") && /^[0-9a-f:.]+$/i.test(t)) return new RegExp(`(?<![0-9a-f:])${esc}(?![0-9a-f:])`, "i");
+  return new RegExp(esc, "i");
+}
+function setSearch(q) {
+  search.q = q;
+  search.terms = q.trim().split(/\s+/).filter(Boolean).map(termTest);
+}
+function rowMatches(tr) {
+  const text = [...tr.cells].filter((c) => !c.classList.contains("mark-cell")).map((c) => c.textContent).join(" \t ");
+  return search.mode === "all" ? search.terms.every((r) => r.test(text)) : search.terms.some((r) => r.test(text));
+}
+
+/** The search bar, placed above the mark filter, with the raw-packet results box under it. */
+function searchBar() {
+  const wrap = document.createElement("div");
+  wrap.innerHTML = `<div class="search-bar"><span>Search:</span>
+    <input type="search" class="sq" placeholder="Words or IP addresses, separated by spaces" aria-label="Search words or IP addresses">
+    <button type="button" class="sm" data-mode="any" title="Rows with at least one of the words">Any word</button>
+    <button type="button" class="sm" data-mode="all" title="Rows with every one of the words">All words</button>
+    <button type="button" class="sp" title="Search the packets in the capture file itself (runs on the server)">Search raw packets</button>
+    <button type="button" class="sc">Clear</button><span class="sq-note"></span></div>
+    <div class="packet-results" hidden></div>`;
+  const input = wrap.querySelector(".sq");
+  input.value = search.q;
+  const modes = () => wrap.querySelectorAll(".sm").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === search.mode)));
+  modes();
+  let t;
+  input.addEventListener("input", () => { clearTimeout(t); t = setTimeout(() => { setSearch(input.value); applyFilter(); }, 150); });
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") { clearTimeout(t); setSearch(input.value); applyFilter(); } });
+  wrap.addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    if (b.classList.contains("sm")) {
+      search.mode = b.dataset.mode;
+      try { localStorage.setItem("searchMode", search.mode); } catch {}
+      modes();
+      applyFilter();
+    } else if (b.classList.contains("sc")) {
+      input.value = "";
+      setSearch("");
+      wrap.querySelector(".packet-results").hidden = true;
+      applyFilter();
+    } else if (b.classList.contains("sp")) searchPackets(input.value, wrap.querySelector(".packet-results"), b);
+    else if (b.classList.contains("pr-close")) wrap.querySelector(".packet-results").hidden = true;
+  });
+  return wrap;
+}
+
+async function searchPackets(q, box, btn) {
+  box.hidden = false;
+  if (!q.trim()) { box.innerHTML = `<p class="pr-head">Type a word or IP address first. <button type="button" class="pr-close">Close</button></p>`; return; }
+  btn.disabled = true;
+  box.innerHTML = `<p class="pr-head">Searching the packets in the capture file…</p>`;
+  try {
+    const res = await api(`/api/captures/${currentReport.id}/packets?${new URLSearchParams({ q, mode: search.mode })}`);
+    const data = await res.json();
+    if (!res.ok) { box.innerHTML = `<p class="pr-head">${escapeHtml(data.error || "Search failed.")} <button type="button" class="pr-close">Close</button></p>`; return; }
+    const n = data.packets.length;
+    const head = n
+      ? `${data.more ? `More than ${data.limit} packets match; showing the first ${data.limit}.` : `${n} packet${n === 1 ? " matches" : "s match"}.`}`
+      : "No packets match.";
+    const slow = data.timed_out ? " The search took too long and was stopped; the list may be incomplete." : "";
+    box.innerHTML = `<p class="pr-head"><strong>Raw packets</strong> (${search.mode === "all" ? "all words" : "any word"}: ${escapeHtml(q.trim())}): ${head}${slow} <button type="button" class="pr-close">Close</button></p>` +
+      (n ? `<div class="pr-scroll"><table><thead><tr><th>No.</th><th>Time</th><th>Source</th><th>Destination</th><th>Protocol</th><th>Length</th><th>Info</th></tr></thead><tbody>${
+        data.packets.map((p) => `<tr><td>${p.no}</td><td>${localTime(p.time_UTC)}</td><td>${escapeHtml(p.src)}</td><td>${escapeHtml(p.dst)}</td><td>${escapeHtml(p.proto)}</td><td>${p.len}</td><td>${escapeHtml(p.info)}</td></tr>`).join("")
+      }</tbody></table></div>` : "");
+  } catch {
+    box.innerHTML = `<p class="pr-head">Search failed. <button type="button" class="pr-close">Close</button></p>`;
+  } finally {
+    btn.disabled = false;
+  }
+}
+
 /** Hide marked rows per the filter, then update the filter buttons and the tab counts ("18 of 24"). */
 function applyFilter(el = $("#report")) {
-  let off = 0;
+  let off = 0, matched = 0;
+  // Mark filter: only the marked sections' own rows (never the Whitelist / Blacklist / To-do tabs).
   for (const tr of el.querySelectorAll("tr[data-section]:not(.mark-copy)")) {
     const marks = tr.dataset.marks ? tr.dataset.marks.split(" ") : [];
     tr.hidden = marks.some((k) => hidden.has(k));
     if (tr.hidden) off++;
   }
+  // Word / IP search: every table row in every counted tab; both filters must let a row through.
+  for (const panel of el.querySelectorAll(".tab-panel")) {
+    if (NO_COUNT.has(panel.id.replace(/^panel-/, ""))) continue;
+    for (const tr of panel.querySelectorAll("table tbody tr")) {
+      const own = tr.dataset.section && !tr.classList.contains("mark-copy"); // already set by the mark filter
+      if (own && tr.hidden) continue;
+      if (!own) tr.hidden = false;
+      if (!search.terms.length) continue;
+      if (rowMatches(tr)) { matched++; continue; }
+      tr.hidden = true;
+    }
+  }
+  const sn = el.querySelector(".search-bar .sq-note");
+  if (sn) sn.textContent = search.terms.length ? `${matched} matching row${matched === 1 ? "" : "s"} in this report` : "";
   for (const b of el.querySelectorAll(".mark-filter .mf")) b.setAttribute("aria-pressed", String(hidden.has(b.dataset.kind)));
   const note = el.querySelector(".mark-filter .mf-note");
   if (note) note.textContent = hidden.size ? `${off} row${off === 1 ? "" : "s"} hidden` : "Showing everything";
@@ -587,6 +684,7 @@ async function showReport(id, fetchIt = true, markId = null) {
     if (!res.ok) { location.hash = ""; return; }
     currentReport = { id, ...(await res.json()) };
     currentTab = null; // a newly opened report starts on the first tab (Summary)
+    setSearch(""); // and with no search
     await loadMarks();
   }
   $("#lists-view").hidden = true;
@@ -600,7 +698,7 @@ async function showReport(id, fetchIt = true, markId = null) {
   el.innerHTML = marked.parse(currentReport.markdown);
   addMarkSections(el);
   const tabs = buildTabs(el);
-  el.querySelector(".tabs")?.before(filterBar());
+  el.querySelector(".tabs")?.before(searchBar(), filterBar());
   decorateMarks(el);
   // In-report anchors must not change the route; a link into another tab opens that tab first.
   el.querySelectorAll('a[href^="#"]').forEach((a) => a.addEventListener("click", async (e) => {

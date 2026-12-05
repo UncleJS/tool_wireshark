@@ -5,6 +5,7 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import fsp from "node:fs/promises";
+import { spawn } from "node:child_process";
 import net from "node:net";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -395,6 +396,75 @@ app.post(
     void pump();
     log(`capture ${id}: re-run requested`);
     res.status(202).json({ id });
+  }),
+);
+
+// ---------------------------------------------------------------- raw packet search
+// Runs tshark over the stored capture file. Each search term is either an IP address (matched as a packet's
+// source or destination) or text (matched case-insensitively in the raw packet bytes, the protocol name or the
+// packet summary).
+const SEARCH_MAX_ROWS = 1000;
+const SEARCH_TIMEOUT_MS = 120_000;
+
+/** Build a tshark display filter from the user's terms; every term is escaped into a quoted regex string. */
+function packetFilter(terms: string[], mode: "any" | "all"): string {
+  const parts = terms.map((t) => {
+    const v = net.isIP(t);
+    if (v === 4) return `ip.addr == ${t}`;
+    if (v === 6) return `ipv6.addr == ${t}`;
+    const re = "(?i)" + t.replace(/[.*+?^${}()|[\]\\\/-]/g, "\\$&");
+    const lit = `"${re.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+    return `(frame matches ${lit} || _ws.col.info matches ${lit} || _ws.col.protocol matches ${lit})`;
+  });
+  return parts.join(mode === "all" ? " && " : " || ");
+}
+
+app.get(
+  "/api/captures/:id/packets",
+  wrap(async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: "Bad id." });
+    const mode = req.query.mode === "all" ? "all" : "any";
+    const terms = String(req.query.q ?? "").trim().split(/\s+/).filter(Boolean);
+    if (!terms.length) return res.status(400).json({ error: "Type something to search for." });
+    if (terms.length > 20 || terms.some((t) => t.length > 200 || /[\x00-\x1f\x7f]/.test(t)))
+      return res.status(400).json({ error: "Use at most 20 search terms of up to 200 characters." });
+    const [rows] = await pool.query("SELECT stored_name FROM captures WHERE id=?", [id]);
+    const cap = (rows as any[])[0];
+    if (!cap) return res.status(404).json({ error: "No such capture." });
+    const file = path.join(DIRS.captures, path.basename(cap.stored_name));
+    try {
+      await fsp.access(file);
+    } catch {
+      return res.status(410).json({ error: "The capture file is gone, so its packets cannot be searched." });
+    }
+    const args = ["-r", file, "-n", "-Y", packetFilter(terms, mode), "-T", "fields", "-E", "separator=/t", "-E", "occurrence=f",
+      "-e", "frame.number", "-e", "frame.time_epoch", "-e", "_ws.col.def_src", "-e", "_ws.col.def_dst",
+      "-e", "_ws.col.protocol", "-e", "frame.len", "-e", "_ws.col.info"];
+    const child = spawn("tshark", args, { stdio: ["ignore", "pipe", "pipe"] });
+    const packets: any[] = [];
+    let more = false, timedOut = false, stderr = "", buf = "";
+    const timer = setTimeout(() => { timedOut = true; child.kill("SIGKILL"); }, SEARCH_TIMEOUT_MS);
+    req.on("close", () => { if (!res.writableEnded) child.kill("SIGKILL"); });
+    child.stderr.on("data", (d) => { if (stderr.length < 4000) stderr += d; });
+    child.stdout.on("data", (d) => {
+      buf += d;
+      let nl;
+      while ((nl = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        if (!line) continue;
+        if (packets.length >= SEARCH_MAX_ROWS) { more = true; child.kill("SIGKILL"); return; }
+        const [no, t, src, dst, proto, len, info] = line.split("\t");
+        packets.push({ no: Number(no), time_UTC: isoUtc(new Date(Number(t) * 1000)), src, dst, proto, len: Number(len), info: (info ?? "").trim() });
+      }
+    });
+    const code: number | null = await new Promise((r) => child.on("close", r));
+    clearTimeout(timer);
+    if (res.writableEnded) return;
+    if (code !== 0 && !more && !timedOut && !packets.length)
+      return res.status(500).json({ error: `tshark could not search the file: ${stderr.trim().slice(0, 300) || `exit ${code}`}` });
+    res.json({ packets, more, timed_out: timedOut, limit: SEARCH_MAX_ROWS });
   }),
 );
 

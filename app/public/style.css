@@ -92,6 +92,23 @@ body.report-open main { max-width: none; }
 .mark-filter button:hover { border-color: var(--accent); }
 .mark-filter .mf[aria-pressed="true"], .mark-filter .mf[aria-pressed="true"]:hover { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
 .mark-filter .mf-note { color: var(--muted); margin-left: .3rem; }
+.search-bar { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: 1rem 0 0; font-size: .9rem; }
+.search-bar > span:first-child { font-weight: 600; }
+.search-bar .sq { flex: 1 1 18rem; min-width: 12rem; font: inherit; padding: .35rem .6rem; border: 1px solid var(--border); border-radius: 6px; background: var(--panel-2); color: var(--text); }
+.search-bar .sq:focus { outline: 2px solid var(--accent); outline-offset: 0; }
+.search-bar button { font: inherit; font-size: .85rem; padding: .3rem .7rem; border: 1px solid var(--border); border-radius: 6px; background: var(--panel-2); color: var(--text); cursor: pointer; }
+.search-bar button:hover { border-color: var(--accent); }
+.search-bar button:disabled { opacity: .6; cursor: progress; }
+.search-bar .sm[aria-pressed="true"], .search-bar .sm[aria-pressed="true"]:hover { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.search-bar .sq-note { color: var(--muted); margin-left: .3rem; }
+.packet-results { margin: .6rem 0 0; padding: .6rem .8rem; border: 1px solid var(--border); border-radius: 8px; background: var(--panel-2); }
+.packet-results .pr-head { margin: 0 0 .5rem; }
+.packet-results .pr-head:last-child { margin: 0; }
+.packet-results .pr-close { font: inherit; font-size: .8rem; margin-left: .4rem; padding: .15rem .55rem; border: 1px solid var(--border); border-radius: 5px; background: var(--panel); color: var(--text); cursor: pointer; }
+.packet-results .pr-scroll { max-height: 26rem; overflow: auto; }
+.packet-results table { width: 100%; border-collapse: collapse; font-size: .85rem; }
+.packet-results th, .packet-results td { text-align: left; padding: .25rem .5rem; border-bottom: 1px solid var(--border); vertical-align: top; }
+.packet-results th { position: sticky; top: 0; background: var(--panel-2); }
 .markdown tr[hidden] { display: none; }
 .mark-pick .btn.pick.on.whitelist { background: #1f7a3d; border-color: #1f7a3d; color: #fff; }
 .mark-pick .btn.pick.on.blacklist { background: #b42318; border-color: #b42318; color: #fff; }

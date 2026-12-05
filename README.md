@@ -27,6 +27,7 @@ Upload a Wireshark capture (`.pcap` / `.pcapng`) in your browser and get a plain
   - [How the abuse.ch lists are matched](#how-the-abusech-lists-are-matched)
 - [Deleting captures](#deleting-captures)
 - [Whitelist, blacklist and to-do](#whitelist-blacklist-and-to-do)
+- [Search](#search)
 - [Lifecycle scripts](#lifecycle-scripts)
 - [Settings](#settings)
 - [Data and privacy](#data-and-privacy)
@@ -253,6 +254,17 @@ A to-do finds its line by the line's text. If a re-run of the capture changes th
 
 [↑ Back to TOC](#table-of-contents)
 
+## Search
+
+A **Search** bar above the report's tabs finds words and IP addresses. Separate several terms with spaces.
+
+- Case is ignored. **Any word** shows rows with at least one of the terms; **All words** shows rows with every term. The browser remembers which one is on.
+- In an IP address term, only the whole address matches: `10.0.0.1` doesn't match `10.0.0.15`.
+- **In the report (default)**: rows filter as you type, in every tab except Summary and Host map. The tab counts read "1 of 2" and the bar says how many rows match. The search and the Hide whitelisted / blacklisted / to-do filter both apply: a row shows only if both let it through. **Clear** empties the search, and each newly opened report starts with none.
+- **Search raw packets** searches the capture file itself, on the server, with tshark. An IP address term matches packets to or from that address; a word matches the packet bytes, the protocol name or the packet summary. The matches appear in a box under the bar: packet number, time, source, destination, protocol, length and summary. It shows at most 1,000 packets and stops after 2 minutes, and says so when either happens. It doesn't look up host names, so nothing goes online. It needs the capture file, so it fails once the capture is deleted.
+
+[↑ Back to TOC](#table-of-contents)
+
 ## Lifecycle scripts
 
 All scripts are in [`scripts/`](scripts/), work from any directory, and support `-h` / `--help`. Shared names live in [`scripts/common.sh`](scripts/common.sh).
@@ -312,6 +324,7 @@ Blocklists: abuse.ch Feodo Tracker, Spamhaus DROP and FireHOL level 1, plus abus
 | `GET /api/captures` | Captures with status, stage and finding counts. |
 | `GET /api/captures/:id/report` | Report as JSON (`markdown`, `file_name`, `original_name`). |
 | `GET /api/captures/:id/report.md` | Report as a Markdown download. |
+| `GET /api/captures/:id/packets?q=…&mode=any\|all` | Searches the capture file's packets for the space-separated terms (IP addresses match source or destination; words match packet bytes, protocol or summary, case ignored). Returns `{ packets: [{ no, time_UTC, src, dst, proto, len, info }], more, timed_out, limit }`; at most 1,000 packets, 2-minute limit. 410 if the file is gone. |
 | `DELETE /api/captures/:id` | Deletes the capture, its report and findings (409 while it is being analysed). Its marks are kept. |
 | `GET /api/marks` | All whitelist, blacklist and to-do marks, with `report_exists` for whether the marked report is still there. |
 | `POST /api/marks` | JSON `{ kind, host, capture_id, section, line_text, note }`; `kind` is `whitelist`, `blacklist` or `todo`. `host` (an IP address) is required for whitelist and blacklist and ignored for to-do. Returns `{ id }`. |
