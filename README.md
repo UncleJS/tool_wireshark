@@ -11,6 +11,7 @@ Upload a Wireshark capture (`.pcap` / `.pcapng`) in your browser and get a plain
 ## Table of Contents
 
 - [What the report contains](#what-the-report-contains)
+- [Screenshots](#screenshots)
 - [How it works](#how-it-works)
 - [Requirements](#requirements)
 - [Install and run](#install-and-run)
@@ -48,6 +49,8 @@ Upload a Wireshark capture (`.pcap` / `.pcapng`) in your browser and get a plain
 - **Things worth a look**: low-risk and informational findings.
 - **How this report was made**: which sources were used, and what was skipped.
 
+Addresses in reserved and documentation ranges (198.18.0.0/15, the TEST-NETs, 240.0.0.0/4 and similar) are labelled reserved and are not looked up or matched against blocklists. Reverse-lookup (`.arpa`) names don't trigger the DNS-tunnelling rule.
+
 Built-in rules look for plaintext logins (FTP, Telnet, POP3, IMAP, SMTP, HTTP Basic), unencrypted web traffic, port scans and sweeps, regular "check-in" (beaconing) patterns, DNS tunnelling and random-looking names, many failed DNS lookups, ports often used by malware, failed and reset connections, and large uploads.
 
 [↑ Back to TOC](#table-of-contents)
@@ -56,7 +59,7 @@ Built-in rules look for plaintext logins (FTP, Telnet, POP3, IMAP, SMTP, HTTP Ba
 
 ![Summary Page](summary.png)
 
-![Threads & Red Flags](threatsRedFlags.png)
+![Threats & Red Flags](threatsRedFlags.png)
 
 ![Things Worth a Look](thingsWorthLook.png)
 
@@ -64,8 +67,7 @@ Built-in rules look for plaintext logins (FTP, Telnet, POP3, IMAP, SMTP, HTTP Ba
 
 ![Timeline](timeline.png)
 
-
-
+[↑ Back to TOC](#table-of-contents)
 
 ## How it works
 
@@ -78,8 +80,6 @@ flowchart LR
   SUR --> VOL
   APP -->|RDAP, rDNS, geolocation,<br/>blocklists, VirusTotal, AbuseIPDB| NET((Internet))
 ```
-
----
 
 ```mermaid
 sequenceDiagram
@@ -98,7 +98,7 @@ sequenceDiagram
   A-->>B: Markdown report (view + download)
 ```
 
-All three containers run in one rootless Podman pod (`wireshark`), managed by Quadlet units in [`quadlet/`](quadlet/). Only the web port is published. MariaDB (3306) and the Suricata scan service (10351) are reachable only inside the pod. Captures are analysed one at a time, in upload order.
+All three containers run in one rootless Podman pod (`wireshark`), managed by Quadlet units in [`quadlet/`](quadlet/). Only the web port is published (on `0.0.0.0:10350`, plain HTTP; see [Login and access](#login-and-access)). MariaDB (3306) and the Suricata scan service (10351) are reachable only inside the pod. Captures are analysed one at a time, in upload order.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -117,13 +117,15 @@ scripts/install.sh   # secrets, images, Quadlet units
 scripts/start.sh     # starts the pod and prints the URLs
 ```
 
-The first `install.sh` prints the web login password once; to choose your own instead, see [Set the login password](#set-the-login-password). Then open `http://<this-host>:10350` from any machine on the LAN, log in, and drop a capture onto the page. Reports can be viewed in the browser or downloaded as `.md`.
+The first `install.sh` prints the web login password once; to choose your own instead, see [Set the login password](#set-the-login-password). Then open `http://<this-host>:10350` from any machine on the LAN, log in, and drop a capture onto the page. Reports can be viewed in the browser or downloaded as `.md`. Uploading works with the keyboard alone, and a **Cancel** button stops an upload in progress.
 
 [↑ Back to TOC](#table-of-contents)
 
 ## Login and access
 
 The web page asks for one shared password. It is stored in the Podman secret `wireshark-app-password`; there is no config file to edit.
+
+**The app is published on `0.0.0.0:10350` over plain HTTP, so the login password and the session cookie cross the LAN unencrypted.** If the LAN is not trusted, put the app behind a TLS reverse proxy or firewall the port. Responses carry a strict Content-Security-Policy, `X-Content-Type-Options: nosniff` and `Referrer-Policy: no-referrer`.
 
 ### Set the login password
 
@@ -163,8 +165,8 @@ podman secret inspect --showsecret --format '{{.SecretData}}' wireshark-app-pass
 
 ### Login behaviour
 
-- A login lasts until the browser is closed. Restarting the app also ends all logins.
-- After 10 wrong passwords from one address, or 50 from all addresses together, logins are refused for 15 minutes.
+- A session expires after `SESSION_IDLE_HOURS` (default 12) without use, or `SESSION_MAX_DAYS` (default 7) in total (see [Settings](#settings)). Restarting the app also ends all logins.
+- The failed-login lockout is per address: after 10 wrong passwords within 15 minutes, logins from that address are refused.
 - The login cookie is named `wireshark_session`, so it doesn't clash with other apps on the same host (browsers share cookies across ports).
 - Uploads, deletes and logins sent from other websites are refused (checked with the `Sec-Fetch-Site` and `Origin` headers), so a page you visit can't use your browser to push files to the app.
 
@@ -242,7 +244,7 @@ When the abuse.ch key is removed or rejected, the URLhaus and ThreatFox entries 
 In the report list, **View** opens a finished capture's report and **.md** downloads it. **Re-run** (on finished and failed captures) analyses it again, as described below.
 
 - **Tabs**: each section of the report is a tab, shown as a filled button. **Summary** comes first and is open when a report opens. The other tabs show how many rows they hold, for example "Threats and red flags (3)"; Summary, Host map and How this report was made have no count. A link inside the report to another section opens that tab.
-- **⬇ Download .md** saves the report as Markdown. Its first lines are a plain-text count of high, medium and low findings and packets, and it carries a small style block so its tables span the full width in Markdown viewers that allow it. The web view ignores that block.
+- **⬇ Download .md** saves the report as Markdown. Under the title, the severity summary is plain-text pills (`HIGH 3` …), so viewing a report makes no request to a third party. The download's first lines are a plain-text count of high, medium and low findings and packets, and it carries a small style block so its tables span the full width in Markdown viewers that allow it. The web view ignores that block.
 - **↻ Re-run analysis** (or **Re-run** in the list) analyses the same capture again with the current rules, blocklists and lookups, for example after new blocklist entries or API keys. The page goes back to the report list, where the capture shows as queued, then being analysed. The old report stays readable until the new one replaces it, and marks are kept. A capture that is already queued or being analysed can't be re-run, and a re-run fails if the capture file has been deleted.
 
 [↑ Back to TOC](#table-of-contents)
@@ -257,7 +259,7 @@ The **Host map** tab draws every host pair in the capture (loopback traffic left
   - **Sankey**: the data from the hosts that started conversations, through the service, to who runs the destination. Each column shows up to 12 entries; the rest are merged into "Other".
   - **Matrix**: rows are the hosts that started conversations and columns the hosts they talked to. Darker cells carried more data. It shows up to 30 × 30.
   - **Static (as in .md)**: the Mermaid diagrams exactly as they appear in the downloaded file.
-- **Filters**: show or hide local, internet and multicast hosts, **Threats only**, one **Service**, and **Hide hosts under** a traffic size. When a capture has more than 150 hosts, the map opens with a threshold that shows about the busiest 150. **Find host** highlights hosts whose name, IP address or owner matches, and dims the rest. **Fit** fits the graph to the window, and **Reset** clears the filters. The report's **Hide whitelisted / blacklisted** filter applies to the map too.
+- **Filters**: show or hide local, internet and multicast hosts, **Threats only**, one **Service**, and **Hide hosts under** a traffic size. When a capture has more than 150 hosts, the map opens with a threshold that shows about the busiest 150. **Find host** highlights hosts whose name, IP address or owner matches, and dims the rest; Enter selects the first match. If the map fails to load, **Try again** reloads it. The Sankey and Matrix views can be used with the keyboard. **Fit** fits the graph to the window, and **Reset** clears the filters. The report's **Hide whitelisted / blacklisted** filter applies to the map too.
 - **Details**: click a host for its names, owner, country, data, blocklist hits and the hosts it talks with. Its **✓ White**, **⛔ Black** and **☐ To-do** buttons work like the ones on report rows: click a lit button, then **Remove?**, to take the mark off. **Find in report** searches the report's tables for the host. Click a line or a matrix cell for that pair's services, ports, data each way, packets, connections and first and last time.
 - **Colours**: blue for your machine, green for local, light blue for internet, grey for multicast, and red for anything in a threat finding. A double ring means whitelisted, and a dashed ring means blacklisted.
 - Reports made before the interactive map existed show the static diagram with a hint. Re-run them to get the interactive map.
@@ -266,7 +268,7 @@ The **Host map** tab draws every host pair in the capture (loopback traffic left
 
 ## Deleting captures
 
-- Each capture in the list has a **Delete** button; click it, then click **Confirm** within 5 seconds. It removes the capture file, its report and its findings. A capture that is being analysed can't be deleted until it has finished.
+- Each capture in the list has a **Delete** button; click it, then click **Confirm** within 5 seconds. It removes the capture file and its report. A capture that is being analysed can't be deleted until it has finished.
 - Automatic deletion is off by default. Set `RETENTION_DAYS` (see [Settings](#settings)) to remove finished captures older than that many days; the check runs at start-up and every hour. Whitelist, blacklist and to-do marks are never deleted by it (see [Whitelist, blacklist and to-do](#whitelist-blacklist-and-to-do)).
 - Deleting a capture never deletes its whitelist, blacklist or to-do marks (see [Whitelist, blacklist and to-do](#whitelist-blacklist-and-to-do)).
 
@@ -343,16 +345,24 @@ Environment variables of the app container (set in [`quadlet/wireshark-app.conta
 | `BLOCKLIST_REFRESH_HOURS` | `24` | How often the blocklists are downloaded again. |
 | `THREATFOX_MAX_AGE_DAYS` | `90` | ThreatFox entries last seen longer ago than this are not used. |
 | `RETENTION_DAYS` | `0` | Delete finished captures and their reports this many days after upload. `0` = never. |
+| `GEO_LOOKUP` | `on` | `off`, `no`, `false` or `0` skips all ip-api.com geolocation lookups (plain HTTP; they send addresses to a third party). Set in the quadlet as `Environment=GEO_LOOKUP=on`. |
+| `ANALYSE_TIMEOUT_MIN` | `120` | tshark watchdog: a capture that takes longer fails and the queue moves on. |
+| `BLOCKLIST_MAX_MB` | `512` | Cap on the size of one blocklist download. |
+| `SESSION_IDLE_HOURS` | `12` | Login session expires after this many idle hours. |
+| `SESSION_MAX_DAYS` | `7` | Login session expires this many days after login, however active. |
+| `SURICATA_MAX_ALERTS` | `20000` | Set on the Suricata container. Alerts beyond this are dropped, with a note in the report. |
 | `TZ` | host time zone | Time zone used for times in the report. |
 
-Blocklists: abuse.ch Feodo Tracker, Spamhaus DROP and FireHOL level 1, plus abuse.ch URLhaus and ThreatFox when an abuse.ch Auth-Key is set (see [API keys](#api-keys)). The status line in the UI and each report show which lists were used.
+Only `GEO_LOOKUP` is set in the quadlet; the others use these defaults from the code. To change one, add an `Environment=NAME=value` line to the matching unit in `quadlet/`, then run `scripts/install.sh` and `scripts/restart.sh`.
+
+Blocklists: abuse.ch Feodo Tracker, Spamhaus DROP and FireHOL level 1, plus abuse.ch URLhaus and ThreatFox when an abuse.ch Auth-Key is set (see [API keys](#api-keys)). The status line in the UI and each report show which lists were used. The status line also shows whether geo lookup is on or off.
 
 [↑ Back to TOC](#table-of-contents)
 
 ## Data and privacy
 
 - Captures, reports and the database stay in the named volumes `wireshark-data` and `wireshark-db`.
-- Internet addresses from a capture are sent to rdap.org (owners), your DNS resolver (reverse DNS) and ip-api.com (location of addresses used without DNS). ip-api.com's free tier is HTTP only, so those lookups are not encrypted.
+- Internet addresses from a capture are sent to rdap.org (owners), your DNS resolver (reverse DNS) and ip-api.com (location of addresses used without DNS). ip-api.com's free tier is HTTP only, so those lookups are not encrypted. Set `GEO_LOOKUP=off` to skip them (see [Settings](#settings)).
 - With keys set, addresses and domains are also sent to VirusTotal and AbuseIPDB.
 - The capture file itself never leaves the pod.
 - All times are stored in UTC (`*_UTC` columns) and shown as `yyyy-MM-dd HH:mm:ss` in local time.
@@ -374,7 +384,7 @@ Blocklists: abuse.ch Feodo Tracker, Spamhaus DROP and FireHOL level 1, plus abus
 | `GET /api/captures/:id/hostmap` | Host map data: `{ version, me, nodes: [{ ip, name, names, owner, scope, group, country, bytes, peers, flagged, blocklists, noDns }], edges: [{ source, target, services, ports, bytes, bytesToServer, bytesToClient, packets, flows, connections, resets, established, flagged, first_UTC, last_UTC }], totals }`. 404 for reports made before it was stored. |
 | `POST /api/captures/:id/rerun` | Queues the capture for analysis again; returns 202 `{ id }`. 409 if it is already queued or being analysed, 410 if the capture file is gone. |
 | `GET /api/captures/:id/packets?q=…&mode=any\|all` | Searches the capture file's packets for the space-separated terms (IP addresses match source or destination; words match packet bytes, protocol or summary, case ignored). Returns `{ packets: [{ no, time_UTC, src, dst, proto, len, info }], more, timed_out, limit }`; at most 1,000 packets, 2-minute limit. 410 if the file is gone. |
-| `DELETE /api/captures/:id` | Deletes the capture, its report and findings (409 while it is being analysed). Its marks are kept. |
+| `DELETE /api/captures/:id` | Deletes the capture and its report (409 while it is being analysed). Its marks are kept. |
 | `GET /api/marks` | All whitelist, blacklist and to-do marks, with `report_exists` for whether the marked report is still there. |
 | `POST /api/marks` | JSON `{ kind, host, capture_id, section, line_text, note }`; `kind` is `whitelist`, `blacklist` or `todo`. `host` (an IP address) is required for whitelist and blacklist and ignored for to-do. Returns `{ id }`. |
 | `PATCH /api/marks/:id` | JSON `{ note }` (multi-line, up to 65,000 characters) and/or `{ done }` (to-dos only). |

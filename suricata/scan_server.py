@@ -22,6 +22,22 @@ DATA_DIR = os.path.realpath(os.environ.get("DATA_DIR", "/data"))
 RULES = "/var/lib/suricata/rules/suricata.rules"
 REFRESH_SECONDS = 24 * 3600
 SCAN_LOCK = threading.Lock()
+# Alerts returned per scan; a noisy rule on a big capture can fire millions of times.
+MAX_ALERTS = max(1, int(os.environ.get("SURICATA_MAX_ALERTS", "20000") or "20000"))
+# Largest request body accepted (the request is a small JSON object with two paths).
+MAX_BODY = 64 * 1024
+# eve.json with alerts only: the default config also writes flow, dns, tls, ... events, which can be many GB for a
+# large capture. --include replaces the whole `outputs` list with this one.
+EVE_ALERTS_ONLY = """%YAML 1.1
+---
+outputs:
+  - eve-log:
+      enabled: yes
+      filetype: regular
+      filename: eve.json
+      types:
+        - alert
+"""
 
 
 def utc(ts: float) -> str:
@@ -84,11 +100,17 @@ def scan(pcap: str, out: str) -> dict:
         return {"error": "no Suricata rules available yet", "alerts": []}
     shutil.rmtree(out, ignore_errors=True)
     os.makedirs(out, exist_ok=True)
-    cmd = ["suricata", "-r", pcap, "-l", out, "-S", RULES, "-k", "none",
-           "--set", "outputs.1.eve-log.enabled=yes"]
+    include = os.path.join(out, "outputs.yaml")
+    with open(include, "w", encoding="utf-8") as fh:
+        fh.write(EVE_ALERTS_ONLY)
+    cmd = ["suricata", "-r", pcap, "-l", out, "-S", RULES, "-k", "none", "--include", include]
     proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=1800)
     alerts = []
+    total = 0
     eve = os.path.join(out, "eve.json")
+    if not os.path.exists(eve):
+        return {"alerts": [], "exit_code": proc.returncode,
+                "error": "Suricata wrote no eve.json, so its alerts are unknown: " + proc.stdout[-1500:]}
     if os.path.exists(eve):
         with open(eve, encoding="utf-8", errors="replace") as fh:
             for line in fh:
@@ -97,6 +119,9 @@ def scan(pcap: str, out: str) -> dict:
                 except ValueError:
                     continue
                 if ev.get("event_type") != "alert":
+                    continue
+                total += 1
+                if len(alerts) >= MAX_ALERTS:
                     continue
                 a = ev.get("alert", {})
                 alerts.append({
@@ -108,9 +133,14 @@ def scan(pcap: str, out: str) -> dict:
                     "category": a.get("category"), "severity": a.get("severity"),
                     "matched": matched(ev),
                 })
-    result = {"alerts": alerts, "exit_code": proc.returncode}
+    result = {"alerts": alerts, "exit_code": proc.returncode, "alerts_total": total}
+    errors = []
     if proc.returncode != 0:
-        result["error"] = proc.stdout[-2000:]
+        errors.append(proc.stdout[-2000:])
+    if total > len(alerts):
+        errors.append(f"only the first {len(alerts)} of {total} alerts were read (SURICATA_MAX_ALERTS)")
+    if errors:
+        result["error"] = "\n".join(errors) if proc.returncode != 0 else errors[0]
     return result
 
 
@@ -135,7 +165,14 @@ class Handler(BaseHTTPRequestHandler):
         if self.path != "/scan":
             return self._send(404, {"error": "not found"})
         try:
-            body = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}")
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            return self._send(400, {"error": "bad Content-Length"})
+        if length < 0 or length > MAX_BODY:
+            self.close_connection = True
+            return self._send(413, {"error": f"request body larger than {MAX_BODY} bytes"})
+        try:
+            body = json.loads(self.rfile.read(length) or b"{}")
             pcap, out = body["pcap"], body["out"]
             if not (isinstance(pcap, str) and isinstance(out, str)):
                 raise ValueError

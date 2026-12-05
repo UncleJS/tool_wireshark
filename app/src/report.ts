@@ -7,7 +7,8 @@ import { sourceLabel } from "./blocklists.js";
 import type { Flow } from "./extract.js";
 import { portMeaning, upTo, type Finding } from "./heuristics.js";
 import { bytes, duration, formatInZone, fromEpoch, REPORT_TZ } from "./time.js";
-import { buildHostMap, flaggedHosts, type HostMap, type MapGroup } from "./hostmap.js";
+import { flaggedHosts, flaggedPairs, pairKey, type HostMap, type MapGroup } from "./hostmap.js";
+import { GEO_LOOKUP } from "./enrich.js";
 
 const MAX_FLOWS = 100;
 const MAX_TIMELINE = 150;
@@ -19,10 +20,11 @@ const MAP_EDGES = 60;
 /** Nodes per column in the Sankey diagram; the rest are merged into "Other …". */
 const SANKEY_PER_COLUMN = 10;
 
-/** Make text from the capture safe in Markdown: no raw HTML, no links, no column breaks. */
+/** Make text from the capture safe in Markdown: no raw HTML, no links, no code spans, no column breaks. */
 const esc = (s: string) =>
   s
     .replace(/\\/g, "\\\\")
+    .replace(/`/g, "\\`")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
@@ -170,7 +172,7 @@ function mermaidMap(m: HostMap): { lines: string[]; note: string } {
       d.label = d.name === ip ? ip : `${mermaidLabel(d.name)}<br/>${ip}`;
     } else if (key.startsWith("owner:")) d.label = `${mermaidLabel(d.name)}<br/>${d.count} host${d.count === 1 ? "" : "s"}`;
     else if (key === "more:internet") d.label = `+${d.count} more internet host${d.count === 1 ? "" : "s"}`;
-    else d.label = `${d.count} more ${d.group === "lan" ? "local" : "multicast / broadcast"} host${d.count === 1 ? "" : "s"}`;
+    else d.label = `${d.count} more ${d.group === "lan" ? "local" : "multicast / broadcast / reserved"} host${d.count === 1 ? "" : "s"}`;
   }
   // One line per pair of drawn nodes.
   const lines = new Map<string, { from: string; to: string; bytes: number; svc: Map<string, number>; flagged: boolean }>();
@@ -189,7 +191,7 @@ function mermaidMap(m: HostMap): { lines: string[]; note: string } {
   const shown = all.slice(0, MAP_EDGES);
   const used = new Set(shown.flatMap((l) => [l.from, l.to]));
   const out = ["flowchart LR"];
-  const titles: Record<MapGroup, string> = { you: "Your machine", lan: "Local network", internet: "Internet", other: "Multicast / broadcast" };
+  const titles: Record<MapGroup, string> = { you: "Your machine", lan: "Local network", internet: "Internet", other: "Multicast / broadcast / reserved" };
   for (const g of ["you", "lan", "internet", "other"] as MapGroup[]) {
     const list = [...draw].filter(([k, d]) => d.group === g && used.has(k));
     if (!list.length) continue;
@@ -255,13 +257,21 @@ function mermaidSankey(m: HostMap): string[] {
   return out;
 }
 
-export function renderReport(a: Analysis, originalName: string, generatedAt: Date): string {
+/** Severity counts as plain-text pills: inline code spans "HIGH 3", "MEDIUM 0", ... The web UI styles code spans that
+ *  match /^(HIGH|MEDIUM|LOW|INFO) \d+$/ as coloured badges; other viewers show them as short code text. */
+function severityPills(count: (s: string) => number): string {
+  return (["high", "medium", "low", "info"] as const).map((s) => `\`${s.toUpperCase()} ${count(s)}\``).join(" ");
+}
+
+/** Markdown report. `map` is the host map built once by the caller (it is also stored for the web UI). */
+export function renderReport(a: Analysis, originalName: string, generatedAt: Date, map: HostMap): string {
   const { ex, hosts, flows, findings, me } = a;
   const threats = findings.filter((f) => f.severity === "high" || f.severity === "medium");
   const worth = findings.filter((f) => f.severity === "low" || f.severity === "info");
   const ext = [...hosts.values()].filter((h) => h.scope === "public");
   const lan = [...hosts.values()].filter((h) => h.scope === "private" || h.scope === "link-local");
   const flagged = flaggedHosts(a);
+  const redPairs = flaggedPairs(a);
   const count = (s: string) => findings.filter((f) => f.severity === s).length;
   const dur = ex.lastTime - ex.firstTime;
   const L: string[] = [];
@@ -278,7 +288,7 @@ export function renderReport(a: Analysis, originalName: string, generatedAt: Dat
     "",
   );
   L.push(
-    `${icon.high}: ${count("high")} · ${icon.medium}: ${count("medium")} · ${icon.low}: ${count("low")} · Packets: ${ex.packetCount}`,
+    `${severityPills(count)} · Packets: ${ex.packetCount}`,
     "",
   );
   L.push("## Table of Contents", "");
@@ -288,7 +298,7 @@ export function renderReport(a: Analysis, originalName: string, generatedAt: Dat
   // ---------------------------------------------------------------- summary
   L.push("## Summary", "");
   L.push(`| | |\n|---|---|`);
-  L.push(`| Capture | \`${esc(originalName)}\` |`);
+  L.push(`| Capture | ${esc(originalName)} |`);
   L.push(`| Time span | ${t(ex.firstTime)} → ${t(ex.lastTime)} (${duration(dur)}, times in ${REPORT_TZ}) |`);
   L.push(`| Packets / data | ${ex.packetCount} packets, ${bytes(ex.totalBytes)} |`);
   L.push(`| Your machine | ${me ? esc(hosts.get(me)!.label) : "could not tell"} |`);
@@ -316,7 +326,7 @@ export function renderReport(a: Analysis, originalName: string, generatedAt: Dat
   // ---------------------------------------------------------------- who's who
   L.push("## Who's who", "");
   L.push("| Host | Role | Name(s) seen | Owner / organisation | Country | Reputation | Data |\n|---|---|---|---|---|---|---|");
-  const order = { private: 0, "link-local": 1, loopback: 2, public: 3, multicast: 4, broadcast: 5, unspecified: 6 } as const;
+  const order = { private: 0, "link-local": 1, loopback: 2, public: 3, multicast: 4, broadcast: 5, reserved: 6, unspecified: 7 } as const;
   const hostList = [...hosts.values()].sort((x, y) => Number(y.ip === me) - Number(x.ip === me) || order[x.scope] - order[y.scope] || y.bytes - x.bytes);
   for (const h of hostList) {
     const names = h.names.slice(0, 4).map((n) => `${n.name} _(${n.kind})_`);
@@ -336,18 +346,23 @@ export function renderReport(a: Analysis, originalName: string, generatedAt: Dat
   // ---------------------------------------------------------------- no DNS
   L.push("## Contacted without a DNS lookup", "");
   L.push(
-    "Internet addresses your devices talked to without a DNS answer for them in this capture. Often harmless (the lookup was cached before the capture started, or the app uses a fixed address), but malware frequently uses hard-coded IPs. **Located** comes from IP geolocation (ip-api.com); **registered** is the country of the organisation that owns the block (RDAP).",
+    `Internet addresses your devices talked to without a DNS answer for them in this capture. Often harmless (the lookup was cached before the capture started, or the app uses a fixed address), but malware frequently uses hard-coded IPs. ${GEO_LOOKUP ? "**Located** comes from IP geolocation (ip-api.com)" : "**Located** was not looked up: IP geolocation is turned off (GEO_LOOKUP=off)"}; **registered** is the country of the organisation that owns the block (RDAP).`,
     "",
   );
   if (!noDns.length) L.push("_None. Every internet address was looked up via DNS first._");
   else {
+    // First contact per host in one pass over the flows (not one pass per host).
+    const firstSeen = new Map<string, number>();
+    for (const { flow: f } of flows)
+      for (const ip of [f.client, f.server]) if (f.first < (firstSeen.get(ip) ?? Infinity)) firstSeen.set(ip, f.first);
     L.push("| Address | Located in | Registered in | Owner / network | Name known from | First contact | Data |\n|---|---|---|---|---|---|---|");
     for (const h of noDns.sort((x, y) => y.bytes - x.bytes)) {
-      const firstFlow = flows.filter((f) => f.flow.server === h.ip || f.flow.client === h.ip).map((f) => f.flow.first);
-      const located = h.geo?.country ? `${h.geo.country}${h.geo.city ? `, ${h.geo.city}` : ""}` : h.geo?.error ? `lookup failed (${h.geo.error})` : "—";
+      const located = !GEO_LOOKUP
+        ? "not looked up (geolocation turned off)"
+        : h.geo?.country ? `${h.geo.country}${h.geo.city ? `, ${h.geo.city}` : ""}` : h.geo?.error ? `lookup failed (${h.geo.error})` : "—";
       const known = h.names.filter((n) => n.kind === "TLS SNI" || n.kind === "HTTP Host").map((n) => `${n.name} (${n.kind})`);
       L.push(
-        `| ${h.blocklists.length ? "⛔ " : ""}${h.ip} | ${esc(located)} | ${esc(h.rdap?.country ?? "—")} | ${esc([h.geo?.isp, h.rdap?.org ?? h.rdap?.network].filter(Boolean).filter((v, i, arr) => arr.indexOf(v) === i).join(" / ") || "—")} | ${esc(known.join(", ")) || "nothing (IP only)"} | ${t(firstFlow.reduce((a, b) => (b < a ? b : a), Infinity))} | ${bytes(h.bytes)} |`,
+        `| ${h.blocklists.length ? "⛔ " : ""}${h.ip} | ${esc(located)} | ${esc(h.rdap?.country ?? "—")} | ${esc([h.geo?.isp, h.rdap?.org ?? h.rdap?.network].filter(Boolean).filter((v, i, arr) => arr.indexOf(v) === i).join(" / ") || "—")} | ${esc(known.join(", ")) || "nothing (IP only)"} | ${t(firstSeen.get(h.ip))} | ${bytes(h.bytes)} |`,
       );
     }
   }
@@ -361,7 +376,7 @@ export function renderReport(a: Analysis, originalName: string, generatedAt: Dat
     const f = e.flow;
     const c = hosts.get(f.client)!;
     const s = hosts.get(f.server)!;
-    const warn = flagged.has(f.server) || flagged.has(f.client) ? "⚠ " : "";
+    const warn = redPairs.has(pairKey(f.client, f.server)) ? "⚠ " : "";
     L.push(
       `| ${esc(c.label)} | ${warn}${esc(s.label)} | ${esc(e.service)} | ${esc(e.why)} | ${Math.max(f.starts.length, 1)} | ${bytes(f.bytesToServer)} / ${bytes(f.bytesToClient)} | ${tShort(f.first)}${f.last - f.first >= 1 ? ` (${duration(f.last - f.first)})` : ""} |`,
     );
@@ -374,7 +389,6 @@ export function renderReport(a: Analysis, originalName: string, generatedAt: Dat
     "Arrows point from the side that started the conversation. Each line is one pair of hosts, labelled with its services and the data it carried; thicker lines carried more. Red hosts and lines are part of a threat finding. The web view has an interactive version of this map with filters, a radial view, a matrix and host details.",
     "",
   );
-  const map = buildHostMap(a);
   if (!map.edges.length) L.push("_Only loopback traffic: nothing to draw._");
   else {
     const drawn = mermaidMap(map);
@@ -416,7 +430,11 @@ export function renderReport(a: Analysis, originalName: string, generatedAt: Dat
   L.push("## How this report was made", "");
   L.push(`- Generated ${formatInZone(generatedAt)} (${REPORT_TZ}) by tool_wireshark, using rules only (no AI).`);
   L.push("- Packets read with tshark. Names come from DNS answers, TLS SNI, HTTP Host, mDNS, DHCP and NetBIOS seen in the capture, then reverse DNS.");
-  L.push("- Owners and registered countries come from RDAP. Locations of addresses used without DNS come from ip-api.com.");
+  L.push(
+    GEO_LOOKUP
+      ? "- Owners and registered countries come from RDAP. Locations of addresses used without DNS come from ip-api.com."
+      : "- Owners and registered countries come from RDAP. IP geolocation (ip-api.com) was turned off (GEO_LOOKUP=off), so no locations were looked up.",
+  );
   const lists = a.blocklists.filter((b) => b.entries > 0).map((b) => b.label);
   L.push(`- Blocklists used: ${lists.length ? lists.join("; ") : "none (none could be loaded)"}.`);
   L.push("- Other threat sources: Suricata with Emerging Threats Open rules" + (a.suricata.rulesUpdated ? ` (rules updated ${formatInZone(new Date(a.suricata.rulesUpdated))})` : "") + ", VirusTotal and AbuseIPDB (when a key is set), and built-in heuristics.");

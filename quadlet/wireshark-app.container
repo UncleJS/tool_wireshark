@@ -30,6 +30,8 @@ Secret=wireshark-app-password,type=env,target=APP_PASSWORD
 Environment=RETENTION_DAYS=0
 # Ignore ThreatFox entries not seen for longer than this many days.
 Environment=THREATFOX_MAX_AGE_DAYS=90
+# Look up locations of addresses used without DNS at ip-api.com (plain HTTP, third party); off = never.
+Environment=GEO_LOOKUP=on
 
 [Service]
 Restart=on-failure

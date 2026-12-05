@@ -2,7 +2,7 @@
 // Copyright (C) 2026 UncleJS
 import { marked } from "/vendor/marked/marked.esm.js";
 import mermaid from "/vendor/mermaid/mermaid.esm.min.mjs";
-import { forgetHostMap, mountHostMap, refreshHostMap, selectHost } from "./hostmap.js";
+import { forgetHostMap, mountHostMap, refreshHostMap, restyleHostMap, selectHost, unmountHostMap } from "./hostmap.js";
 
 const $ = (s) => document.querySelector(s);
 const pad = (n) => String(n).padStart(2, "0");
@@ -10,25 +10,93 @@ const pad = (n) => String(n).padStart(2, "0");
 function localTime(iso) {
   if (!iso) return "—";
   const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return "—";
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
 }
 const escapeHtml = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
-const size = (n) => (n < 1048576 ? `${(n / 1024).toFixed(1)} KiB` : `${(n / 1048576).toFixed(1)} MiB`);
+const num = (v) => (Number.isFinite(Number(v)) ? Number(v) : 0);
+/** A number from the server as text, or "—" when it is missing. */
+const numText = (v) => (v == null || !Number.isFinite(Number(v)) ? "—" : String(Number(v)));
+const size = (n) => (num(n) < 1048576 ? `${(num(n) / 1024).toFixed(1)} KiB` : `${(num(n) / 1048576).toFixed(1)} MiB`);
+/** localStorage can throw (blocked storage); the app must keep working without it. */
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch {} },
+};
+
+// ---------------------------------------------------------------- motion, focus and announcements
+const motionQuery = matchMedia("(prefers-reduced-motion: reduce)");
+const reduceMotion = () => motionQuery.matches;
+const scrollBehavior = () => (reduceMotion() ? "auto" : "smooth");
+/** Move focus to a heading (or other non-control) without scrolling it. */
+function focusHeading(el) {
+  if (!el) return;
+  if (!el.hasAttribute("tabindex")) el.tabIndex = -1;
+  el.focus({ preventScroll: true });
+}
+/** Polite screen reader message (#sr-status); cleared first so the same text is read again. */
+let announceTimer;
+function announce(msg) {
+  const box = $("#sr-status");
+  box.textContent = "";
+  clearTimeout(announceTimer);
+  announceTimer = setTimeout(() => { box.textContent = msg; }, 100);
+}
+/** A signal that aborts with the controller or after ms (just the controller where AbortSignal.any is missing). */
+function timedSignal(signal, ms) {
+  return typeof AbortSignal.any === "function" && typeof AbortSignal.timeout === "function" ? AbortSignal.any([signal, AbortSignal.timeout(ms)]) : signal;
+}
+/** Keyboard for a tab bar: arrows move (wrapping), Home and End jump to the ends. */
+function onTabKey(e, tabs, activate) {
+  const i = tabs.indexOf(e.target.closest('[role="tab"]'));
+  if (i < 0) return;
+  const n = tabs.length;
+  const to = { ArrowRight: (i + 1) % n, ArrowLeft: (i - 1 + n) % n, Home: 0, End: n - 1 }[e.key];
+  if (to === undefined) return;
+  e.preventDefault();
+  activate(tabs[to]);
+  tabs[to].focus();
+}
 
 // ---------------------------------------------------------------- theme
-function applyTheme(t) {
+function applyTheme(t, save) {
   document.documentElement.dataset.theme = t;
-  try { localStorage.setItem("theme", t); } catch {}
+  if (save) store.set("theme", t);
   mermaid.initialize({ startOnLoad: false, securityLevel: "strict", theme: t === "light" ? "default" : "dark" });
+  $("#theme-action").textContent = `: switch to ${t === "dark" ? "light" : "dark"}`;
 }
-applyTheme(document.documentElement.dataset.theme || "dark");
-$("#theme").onclick = () => {
-  applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark");
-  if (!$("#report-view").hidden && currentReport) showReport(currentReport, false);
-};
+applyTheme(document.documentElement.dataset.theme === "light" ? "light" : "dark", false);
+/** Draw the diagrams again in the new theme (from the source kept in data-src) and restyle the host map. */
+async function rethemeDiagrams() {
+  for (const n of document.querySelectorAll(".mermaid[data-processed]")) {
+    if (n.dataset.src == null) continue;
+    n.textContent = n.dataset.src;
+    n.removeAttribute("data-processed");
+  }
+  restyleHostMap();
+  await runMermaid(document.querySelectorAll("#report .mermaid"));
+}
+$("#theme").addEventListener("click", () => {
+  applyTheme(document.documentElement.dataset.theme === "dark" ? "light" : "dark", true);
+  rethemeDiagrams();
+});
+// Another tab changed the theme.
+window.addEventListener("storage", (e) => {
+  if (e.key !== "theme" || (e.newValue !== "light" && e.newValue !== "dark") || e.newValue === document.documentElement.dataset.theme) return;
+  applyTheme(e.newValue, false);
+  rethemeDiagrams();
+});
 
 // ---------------------------------------------------------------- markdown: no raw HTML, safe links only
 const safeUrl = (href) => /^(https?:|#)/i.test(href || "");
+/** Heading ids used in the report being parsed, so repeated titles get -1, -2 ... */
+const headingIds = new Set();
+/** Taken: used earlier in this report, or by the page itself (anything but the old report's own content). */
+function idTaken(id) {
+  if (headingIds.has(id)) return true;
+  const el = document.getElementById(id), report = document.getElementById("report");
+  return !!el && !(el !== report && report.contains(el));
+}
 marked.use({
   renderer: {
     html: ({ text }) => {
@@ -44,122 +112,249 @@ marked.use({
       const ext = !href.startsWith("#");
       return `<a href="${escapeHtml(href)}"${ext ? ' target="_blank" rel="noopener noreferrer"' : ""}>${text}</a>`;
     },
-    image({ href, text }) {
-      return /^https:\/\/img\.shields\.io\//.test(href || "") ? `<img src="${escapeHtml(href)}" alt="${escapeHtml(text)}">` : escapeHtml(text);
+    // No images in the web view: only their (escaped) alt text.
+    image({ text }) {
+      return escapeHtml(text);
+    },
+    // Severity counts under the report title (`HIGH 3`) show as pills; other code spans stay code.
+    codespan({ text }) {
+      const sev = /^(HIGH|MEDIUM|LOW|INFO) (\d+)$/.exec(text);
+      if (sev) return `<span class="pill ${sev[1].toLowerCase()}">${sev[1]} ${sev[2]}</span>`;
+      return `<code>${escapeHtml(text)}</code>`;
     },
     code({ text, lang }) {
-      if (lang === "mermaid") return `<div class="mermaid">${escapeHtml(text)}</div>`;
+      if (lang === "mermaid") return `<div class="mermaid" data-src="${escapeHtml(text)}">${escapeHtml(text)}</div>`;
       return `<pre><code>${escapeHtml(text)}</code></pre>`;
     },
     heading({ tokens, depth }) {
       const text = this.parser.parseInline(tokens);
-      const id = text.replace(/<[^>]+>/g, "").toLowerCase().replace(/&#39;|&amp;|&[a-z]+;/g, "").replace(/[^\w\s-]/g, "").trim().replace(/\s+/g, "-");
+      const base = text.replace(/<[^>]+>/g, "").toLowerCase().replace(/&#39;|&amp;|&[a-z]+;/g, "").replace(/[^\w\s-]/g, "").trim().replace(/\s+/g, "-") || "section";
+      let id = base;
+      for (let i = 1; idTaken(id); i++) id = `${base}-${i}`;
+      headingIds.add(id);
       return `<h${depth} id="${id}">${text}</h${depth}>`;
     },
   },
 });
 
-// ---------------------------------------------------------------- login
+// ---------------------------------------------------------------- server calls
+class LoginRequired extends Error {}
 /** fetch that shows the login form when the session is missing or ended. */
 async function api(url, opts) {
   const res = await fetch(url, opts);
-  if (res.status === 401 && url !== "/api/login") { showLogin(); throw new Error("login required"); }
+  if (res.status === 401 && url !== "/api/login") { showLogin(); throw new LoginRequired("login required"); }
   return res;
 }
+/** The server's {error} text, or the fallback with the HTTP status. */
+async function errorText(res, fallback) {
+  try { const j = await res.json(); if (j && typeof j.error === "string" && j.error) return j.error; } catch {}
+  return `${fallback} (HTTP ${res.status})`;
+}
+/** GET JSON; throws with the server's error text when the answer is not OK. */
+async function getJson(url, what, opts) {
+  const res = await api(url, opts);
+  if (!res.ok) throw new Error(await errorText(res, `Could not load ${what}`));
+  return res.json();
+}
+const quiet = (err) => err instanceof LoginRequired || err?.name === "AbortError";
+const failText = (err, what) => (err?.name === "TimeoutError" ? `${what} took too long; try again.` : err instanceof TypeError ? `${what} failed (network error).` : err?.message || `${what} failed.`);
+
+// ---------------------------------------------------------------- views and login
+const VIEWS = ["login-view", "list-view", "report-view", "lists-view"];
+let loggedIn = false;
+function showView(id) {
+  for (const v of VIEWS) $(`#${v}`).hidden = v !== id;
+  loggedIn = id !== "login-view";
+  $("#logout").hidden = !loggedIn;
+  $("#lists-link").hidden = !loggedIn;
+}
 function showLogin() {
-  clearTimeout(pollTimer);
-  $("#list-view").hidden = true;
-  $("#report-view").hidden = true;
-  $("#logout").hidden = true; $("#lists-link").hidden = true;
-  $("#login-view").hidden = false;
+  stopPolling();
+  reportCtrl?.abort();
+  searchCtrl?.abort();
+  unmountHostMap();
+  document.body.classList.remove("report-open");
+  showView("login-view");
   $("#password").focus();
 }
-$("#login-form").onsubmit = async (e) => {
+$("#login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  $("#login-error").hidden = true;
-  const res = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: $("#password").value }) });
+  const err = $("#login-error");
+  err.hidden = true;
+  let res;
+  try {
+    res = await fetch("/api/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: $("#password").value }) });
+  } catch {
+    err.textContent = "Login failed (network error).";
+    err.hidden = false;
+    return;
+  }
   if (!res.ok) {
-    let msg = `Login failed (HTTP ${res.status})`;
-    try { msg = (await res.json()).error || msg; } catch {}
-    $("#login-error").textContent = msg;
-    $("#login-error").hidden = false;
+    err.textContent = await errorText(res, "Login failed");
+    err.hidden = false;
     return;
   }
   $("#password").value = "";
-  $("#login-view").hidden = true;
   route();
-};
-$("#logout").onclick = async () => { await fetch("/api/logout", { method: "POST" }); showLogin(); };
+});
+$("#logout").addEventListener("click", async () => {
+  try { await fetch("/api/logout", { method: "POST" }); } catch {}
+  showLogin();
+});
 
-// ---------------------------------------------------------------- list
+// ---------------------------------------------------------------- list (polled while something is being analysed)
 let pollTimer = null;
-async function loadList() {
-  const res = await api("/api/captures");
-  const rows = await res.json();
-  $("#login-view").hidden = true;
-  $("#logout").hidden = false; $("#lists-link").hidden = false;
-  if (location.hash === "") $("#list-view").hidden = false;
-  const tb = $("#captures tbody");
-  tb.innerHTML = rows.length ? "" : `<tr><td colspan="7">No captures yet. Upload one above.</td></tr>`;
-  let active = false;
-  for (const r of rows) {
-    const pills = r.status === "done"
-      ? `<span class="pill high">${r.high_count ?? 0} high</span><span class="pill medium">${r.medium_count ?? 0} med</span><span class="pill low">${r.low_count ?? 0} low</span>`
-      : "—";
-    let st = r.status;
-    if (r.status === "processing") { st = r.progress ? `Step ${r.progress.step} of ${r.progress.steps}: ${r.stage ?? ""}` : `processing: ${r.stage ?? ""}`; active = true; }
-    if (r.status === "queued") { st = `queued${r.queue_position ? ` (#${r.queue_position})` : ""}`; active = true; }
-    if (r.status === "failed") st = `failed: ${r.error ?? ""}`;
-    const tr = document.createElement("tr");
-    tr.dataset.id = r.id;
-    tr.innerHTML = `<td>${r.id}</td><td>${escapeHtml(r.original_name)}<br><small>${size(r.size_bytes)}</small></td>
-      <td>${localTime(r.uploaded_UTC)}</td><td>${r.packet_count ?? "—"}</td><td>${pills}</td>
-      <td class="st-${r.status}">${escapeHtml(st)}${r.status === "processing" && r.progress ? progressHtml(r.progress) : ""}</td>
-      <td class="actions">${r.status === "done" ? `<a class="btn btn-primary" href="#report/${r.id}">View</a> <a class="btn" href="/api/captures/${r.id}/report.md">.md</a> ` : ""}${r.status === "done" || r.status === "failed" ? `<button class="btn rerun" type="button">Re-run</button> ` : ""}${r.status !== "processing" ? (armed.has(r.id) ? `<button class="btn del btn-danger" type="button">Confirm</button>` : `<button class="btn del" type="button">Delete</button>`) : ""}</td>`;
-    const del = tr.querySelector(".del");
-    if (del) del.onclick = () => deleteRow(del, r.id);
-    const rr = tr.querySelector(".rerun");
-    if (rr) rr.onclick = () => rerun(r.id, rr);
-    tb.appendChild(tr);
+let pollDelay = 2000;
+const onList = () => loggedIn && location.hash === "" && !document.hidden;
+function stopPolling() { clearTimeout(pollTimer); pollTimer = null; }
+function schedule(ms) { stopPolling(); if (onList()) pollTimer = setTimeout(refreshList, ms); }
+
+/** Messages above the captures table: the last load error, and a notice such as "could not open the report". */
+let listLoadError = "", listNotice = "";
+function showListMessage() {
+  const p = $("#list-error");
+  const msg = [listNotice, listLoadError].filter(Boolean).join(" ");
+  if (p.textContent !== msg) p.textContent = msg;
+  p.hidden = !msg;
+}
+
+/** Load the list; on errors keep trying with a growing delay (2 s up to 60 s). */
+async function refreshList() {
+  try {
+    const active = await loadList();
+    pollDelay = 2000;
+    listLoadError = "";
+    showListMessage();
+    if (active) schedule(2000);
+  } catch (err) {
+    if (quiet(err)) return;
+    if (location.hash === "") showView("list-view");
+    listLoadError = `${failText(err, "Loading the capture list")} Retrying in ${Math.round(pollDelay / 1000)} s.`;
+    showListMessage();
+    schedule(pollDelay);
+    pollDelay = Math.min(pollDelay * 2, 60000);
   }
-  clearTimeout(pollTimer);
-  if (active && location.hash === "") pollTimer = setTimeout(loadList, 2000);
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return stopPolling();
+  if (onList()) { refreshList(); loadStatus(); }
+});
+
+/** Each cell's last HTML, so a poll only rewrites cells that changed (focus and selection stay put). */
+const cellHtml = new WeakMap();
+function setCell(td, html) {
+  if (cellHtml.get(td) === html) return false;
+  td.innerHTML = html;
+  cellHtml.set(td, html);
+  return true;
+}
+/** Selector for a focused control in a captures row, to put focus back after a rewrite. */
+function rowControl(el) {
+  for (const s of [".del", ".rerun", "a.view", "a.md"]) if (el.matches(s)) return s;
+  return null;
+}
+
+/** Returns true while a capture is queued or being analysed. */
+async function loadList() {
+  const rows = await getJson("/api/captures", "the capture list");
+  if (location.hash === "") showView("list-view");
+  const tb = $("#captures tbody");
+  if (!Array.isArray(rows) || !rows.length) {
+    if (!tb.querySelector("tr.empty")) tb.innerHTML = `<tr class="empty"><td colspan="7">No captures yet. Upload one above.</td></tr>`;
+    return false;
+  }
+  tb.querySelector("tr.empty")?.remove();
+  const focused = tb.contains(document.activeElement) ? document.activeElement : null;
+  const focusKey = focused && [focused.closest("tr")?.dataset.id, rowControl(focused)];
+  let active = false;
+  const order = [];
+  for (const r of rows) {
+    const id = numText(r.id);
+    const status = String(r.status ?? "").replace(/[^a-z]/g, "");
+    const pills = status === "done"
+      ? `<span class="pill high">${num(r.high_count)} high</span><span class="pill medium">${num(r.medium_count)} med</span><span class="pill low">${num(r.low_count)} low</span>`
+      : "—";
+    let st = status;
+    if (status === "processing") { st = r.progress ? `Step ${num(r.progress.step)} of ${num(r.progress.steps)}: ${r.stage ?? ""}` : `processing: ${r.stage ?? ""}`; active = true; }
+    if (status === "queued") { st = `queued${r.queue_position ? ` (#${num(r.queue_position)})` : ""}`; active = true; }
+    if (status === "failed") st = `failed: ${r.error ?? ""}`;
+    const actions = (status === "done" ? `<a class="btn btn-primary view" href="#report/${id}">View</a> <a class="btn md" href="/api/captures/${id}/report.md">.md</a> ` : "")
+      + (status === "done" || status === "failed" ? `<button class="btn rerun" type="button">Re-run</button> ` : "")
+      + (status !== "processing" ? (armed.has(Number(id)) ? `<button class="btn del btn-danger" type="button">Confirm</button>` : `<button class="btn del" type="button">Delete</button>`) : "");
+    const cells = [
+      id,
+      `${escapeHtml(r.original_name)}<br><small>${size(r.size_bytes)}</small>`,
+      localTime(r.uploaded_UTC),
+      numText(r.packet_count),
+      pills,
+      `${escapeHtml(st)}${status === "processing" && r.progress ? progressHtml(r.progress) : ""}`,
+      actions,
+    ];
+    let tr = tb.querySelector(`tr[data-id="${id}"]`);
+    if (!tr) {
+      tr = document.createElement("tr");
+      tr.dataset.id = id;
+      for (let i = 0; i < cells.length; i++) tr.append(document.createElement("td"));
+      tr.cells[6].className = "actions";
+    }
+    tr.cells[5].className = `st-${status}`;
+    cells.forEach((html, i) => {
+      if (setCell(tr.cells[i], html)) for (const s of tr.cells[i].querySelectorAll(".prog-bar > span[data-pct]")) s.style.setProperty("--pct", `${s.dataset.pct}%`);
+    });
+    order.push(tr);
+  }
+  const keep = new Set(order);
+  for (const tr of [...tb.rows]) if (!keep.has(tr)) tr.remove();
+  if (order.some((tr, i) => tb.rows[i] !== tr)) tb.append(...order);
+  if (focused && document.activeElement !== focused) {
+    const again = focused.isConnected ? focused : focusKey[1] && tb.querySelector(`tr[data-id="${focusKey[0]}"] ${focusKey[1]}`);
+    again?.focus({ preventScroll: true });
+  }
+  return active;
 }
 
 /** Duration as "1 h 5 min", "12 min 5 s" or "40 s". */
 function duration(ms) {
-  const t = Math.max(0, Math.round(ms / 1000)), h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = t % 60;
+  const t = Math.max(0, Math.round(num(ms) / 1000)), h = Math.floor(t / 3600), m = Math.floor((t % 3600) / 60), sec = t % 60;
   return h ? `${h} h ${m} min` : m ? `${m} min ${sec} s` : `${sec} s`;
 }
 
 /** Count, time-left estimate, overall bar and elapsed time for a capture being analysed. */
 function progressHtml(p) {
+  const done = num(p.done), total = num(p.total), step = num(p.step), steps = num(p.steps) || 1;
   const parts = [];
-  if (p.total) {
-    parts.push(`${p.done} of ${p.total}`);
-    if (p.done > 0 && p.done < p.total) {
-      const left = (p.total - p.done) * (p.step_elapsed_ms / p.done);
+  if (total) {
+    parts.push(`${done} of ${total}`);
+    if (done > 0 && done < total) {
+      const left = (total - done) * (num(p.step_elapsed_ms) / done);
       parts.push(left < 60000 ? "under a minute left" : `about ${Math.round(left / 60000)} min left`);
     }
   }
-  const frac = (p.step - 1 + (p.total ? p.done / p.total : 0)) / p.steps;
-  const pct = Math.round(frac * 100);
+  const frac = (step - 1 + (total ? done / total : 0)) / steps;
+  const pct = Math.min(100, Math.max(0, Math.round(frac * 100)));
   return `${parts.length ? `<div class="prog-detail">${parts.join(" · ")}</div>` : ""}
-    <div class="prog-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><span style="width:${pct}%"></span></div>
+    <div class="prog-bar" role="progressbar" aria-label="Analysis progress" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><span data-pct="${pct}"></span></div>
     <div class="prog-detail">${pct}% · elapsed ${duration(p.elapsed_ms)}</div>`;
+}
+
+function showUploadError(msg) {
+  $("#upload-error").textContent = msg;
+  $("#upload-error").hidden = false;
 }
 
 /** Analyse a stored capture again with the current code and lists; the list then shows its progress. */
 async function rerun(id, btn) {
   if (btn) btn.disabled = true;
-  const res = await api(`/api/captures/${id}/rerun`, { method: "POST" });
-  if (!res.ok) {
-    let msg = `Re-run failed (HTTP ${res.status})`;
-    try { msg = (await res.json()).error || msg; } catch {}
-    $("#upload-error").textContent = msg;
-    $("#upload-error").hidden = false;
+  try {
+    const res = await api(`/api/captures/${id}/rerun`, { method: "POST" });
+    if (!res.ok) showUploadError(await errorText(res, "Re-run failed"));
+    else announce("Analysis started again.");
+  } catch (err) {
+    if (err instanceof LoginRequired) return;
+    showUploadError(failText(err, "Re-run"));
   }
-  if (location.hash === "") loadList();
+  if (btn) btn.disabled = false;
+  if (location.hash === "") refreshList();
   else location.hash = "";
 }
 
@@ -169,81 +364,126 @@ async function deleteRow(btn, id) {
   if (!armed.has(id)) {
     btn.classList.add("btn-danger");
     btn.textContent = "Confirm";
+    cellHtml.delete(btn.closest("td"));
+    announce("Press Confirm within 5 seconds to delete this capture.");
     armed.set(id, setTimeout(() => {
       armed.delete(id);
-      const b = document.querySelector(`tr[data-id="${id}"] .del`);
-      if (b) { b.classList.remove("btn-danger"); b.textContent = "Delete"; }
+      const b = document.querySelector(`#captures tr[data-id="${id}"] .del`);
+      if (b) { b.classList.remove("btn-danger"); b.textContent = "Delete"; cellHtml.delete(b.closest("td")); }
     }, 5000));
     return;
   }
   clearTimeout(armed.get(id));
   armed.delete(id);
   btn.disabled = true;
-  const res = await api(`/api/captures/${id}`, { method: "DELETE" });
-  if (!res.ok) {
-    let msg = `Delete failed (HTTP ${res.status})`;
-    try { msg = (await res.json()).error || msg; } catch {}
-    $("#upload-error").textContent = msg;
-    $("#upload-error").hidden = false;
+  try {
+    const res = await api(`/api/captures/${id}`, { method: "DELETE" });
+    if (!res.ok) showUploadError(await errorText(res, "Delete failed"));
+    else announce("Capture deleted.");
+  } catch (err) {
+    if (err instanceof LoginRequired) return;
+    showUploadError(failText(err, "Delete"));
   }
-  loadList();
+  refreshList();
 }
+$("#captures tbody").addEventListener("click", (e) => {
+  const b = e.target.closest("button");
+  const id = Number(b?.closest("tr")?.dataset.id);
+  if (!b || !id) return;
+  if (b.classList.contains("del")) deleteRow(b, id);
+  else if (b.classList.contains("rerun")) rerun(id, b);
+});
 
 async function loadStatus() {
   try {
-    const s = await (await api("/api/status")).json();
-    const lists = s.blocklists.filter((b) => b.entries > 0);
-    const item = (ok, text) => `<span class="${ok ? "ok" : "bad"}">${ok ? "✔" : "✖"} ${escapeHtml(text)}</span>`;
-    $("#status").innerHTML = [
+    const s = await getJson("/api/status", "the status");
+    const all = Array.isArray(s.blocklists) ? s.blocklists : [];
+    const lists = all.filter((b) => num(b.entries) > 0);
+    const item = (ok, text) => `<span class="${ok ? "ok" : "bad"}"><span aria-hidden="true">${ok ? "✔" : "✖"}</span> ${escapeHtml(text)}</span>`;
+    const html = [
       item(s.suricata?.rules_present, s.suricata?.rules_present ? `Suricata rules (updated ${localTime(s.suricata.rules_updated_UTC)})` : "Suricata rules not loaded yet"),
-      item(lists.length === s.blocklists.length, `Blocklists ${lists.length}/${s.blocklists.length} loaded`),
+      item(lists.length === all.length, `Blocklists ${lists.length}/${all.length} loaded`),
       item(s.virustotal, s.virustotal ? "VirusTotal key set" : "VirusTotal: no key"),
       item(s.abuseipdb, s.abuseipdb ? "AbuseIPDB key set" : "AbuseIPDB: no key"),
-      `<span>${s.retention_days ? `Auto-delete after ${s.retention_days} days` : "Auto-delete off"}</span>`,
+      ...("geo_lookup" in s ? [item(!!s.geo_lookup, s.geo_lookup ? "Geo lookup on" : "Geo lookup off")] : []),
+      `<span>${num(s.retention_days) ? `Auto-delete after ${num(s.retention_days)} days` : "Auto-delete off"}</span>`,
     ].join("");
+    setCell($("#status"), html);
   } catch {}
 }
+// Status every minute, only while the list is on screen.
+setInterval(() => { if (onList()) loadStatus(); }, 60000);
 
 // ---------------------------------------------------------------- upload
+const uploads = new Set();
 function upload(file) {
   $("#upload-error").hidden = true;
+  $("#upload-note").textContent = "";
+  const bar = $("#bar");
+  bar.value = 0;
+  $("#upload-text").textContent = `Uploading ${file.name}…`;
   $("#upload-progress").hidden = false;
+  announce(`Uploading ${file.name}.`);
   const fd = new FormData();
   fd.append("file", file);
   const xhr = new XMLHttpRequest();
+  uploads.add(xhr);
+  const finish = () => { uploads.delete(xhr); if (!uploads.size) $("#upload-progress").hidden = true; };
   xhr.open("POST", "/api/captures");
   xhr.upload.onprogress = (e) => {
-    if (e.lengthComputable) {
-      $("#bar").value = (e.loaded / e.total) * 100;
-      $("#upload-text").textContent = `Uploading ${file.name}: ${size(e.loaded)} / ${size(e.total)}`;
-    }
+    if (!e.lengthComputable) return;
+    bar.value = (e.loaded / e.total) * 100;
+    $("#upload-text").textContent = `Uploading ${file.name}: ${size(e.loaded)} / ${size(e.total)}`;
+  };
+  // All bytes sent; the server still stores and checks the file.
+  xhr.upload.onload = () => {
+    bar.removeAttribute("value");
+    $("#upload-text").textContent = `Saving ${file.name} on the server…`;
+    announce("Upload sent; saving on the server.");
   };
   xhr.onload = () => {
-    $("#upload-progress").hidden = true;
+    finish();
     if (xhr.status === 401) return showLogin();
     if (xhr.status !== 201) {
       let msg = `Upload failed (HTTP ${xhr.status})`;
       try { msg = JSON.parse(xhr.responseText).error || msg; } catch {}
-      $("#upload-error").textContent = msg;
-      $("#upload-error").hidden = false;
-    }
-    loadList();
+      showUploadError(msg);
+    } else announce(`${file.name} uploaded; analysis queued.`);
+    refreshList();
   };
-  xhr.onerror = () => { $("#upload-progress").hidden = true; $("#upload-error").textContent = "Upload failed (network error)."; $("#upload-error").hidden = false; };
+  xhr.onerror = () => { finish(); showUploadError("Upload failed (network error)."); };
+  xhr.onabort = () => { finish(); $("#upload-note").textContent = `Upload of ${file.name} cancelled.`; };
   xhr.send(fd);
 }
-$("#file").onchange = (e) => e.target.files[0] && upload(e.target.files[0]);
+function uploadFiles(files) {
+  if (!files?.length) return;
+  upload(files[0]);
+  if (files.length > 1) $("#upload-note").textContent = `Only one capture is uploaded at a time: uploading ${files[0].name}. Add the other ${files.length - 1} one by one.`;
+}
+$("#upload-cancel").addEventListener("click", () => { for (const x of [...uploads]) x.abort(); });
+$("#file").addEventListener("change", (e) => {
+  uploadFiles(e.target.files);
+  e.target.value = ""; // the same file can be chosen again
+});
 const drop = $("#drop");
-drop.ondragover = (e) => { e.preventDefault(); drop.classList.add("over"); };
-drop.ondragleave = () => drop.classList.remove("over");
-drop.ondrop = (e) => { e.preventDefault(); drop.classList.remove("over"); if (e.dataTransfer.files[0]) upload(e.dataTransfer.files[0]); };
+// A file dropped outside the drop zone must not make the browser open (and leave) the page.
+document.addEventListener("dragover", (e) => e.preventDefault());
+document.addEventListener("drop", (e) => e.preventDefault());
+drop.addEventListener("dragover", (e) => { e.preventDefault(); drop.classList.add("over"); });
+drop.addEventListener("dragleave", (e) => { if (!drop.contains(e.relatedTarget)) drop.classList.remove("over"); });
+drop.addEventListener("drop", (e) => { e.preventDefault(); drop.classList.remove("over"); uploadFiles(e.dataTransfer?.files); });
 
 // ---------------------------------------------------------------- report view
 let currentReport = null;
-/** Open tab of the shown report (section id); kept when the theme re-renders the report. */
+/** Tab bar of the shown report ({ show, panelOf }). */
+let currentTabs = null;
+/** Open tab of the shown report (section id). */
 let currentTab = null;
+/** Aborted when another report opens or the report is left; stops stale answers winning. */
+let reportCtrl = null;
 /** Sections without a meaningful item count. */
 const NO_COUNT = new Set(["summary", "host-map", "how-this-report-was-made"]);
+const FOCUSABLE = "a[href], button, input, select, textarea, [tabindex]";
 
 /** Split the rendered report into the header and one tab per section, Summary first. */
 function buildTabs(el) {
@@ -267,6 +507,7 @@ function buildTabs(el) {
   const bar = document.createElement("div");
   bar.className = "tabs";
   bar.setAttribute("role", "tablist");
+  bar.setAttribute("aria-label", "Report sections");
   const panels = new Map();
   for (const sec of tabbed) {
     const panel = document.createElement("div");
@@ -282,7 +523,6 @@ function buildTabs(el) {
     btn.id = `tab-${sec.id}`;
     btn.dataset.section = sec.id;
     btn.setAttribute("role", "tab");
-    btn.setAttribute("aria-controls", panel.id);
     btn.textContent = NO_COUNT.has(sec.id) ? sec.title : `${sec.title} (${rows})`;
     btn.dataset.title = sec.title;
     panel.setAttribute("aria-labelledby", btn.id);
@@ -290,7 +530,8 @@ function buildTabs(el) {
     panels.set(sec.id, panel);
   }
   panels.values().next().value.before(bar);
-  const rendered = new Set();
+  /** Host map mounted (cleared when loading it failed, so the next visit tries again). */
+  let mapMounted = false;
   const show = async (id) => {
     if (!panels.has(id)) id = tabbed[0].id;
     currentTab = id;
@@ -298,29 +539,29 @@ function buildTabs(el) {
       const on = b.dataset.section === id;
       b.setAttribute("aria-selected", String(on));
       b.tabIndex = on ? 0 : -1;
+      if (on && bar.scrollWidth > bar.clientWidth) b.scrollIntoView({ block: "nearest", inline: "nearest" });
     }
     for (const [pid, p] of panels) p.hidden = pid !== id;
-    // Mermaid needs a visible element to measure, so diagrams render when their tab first opens.
-    if (!rendered.has(id)) {
-      rendered.add(id);
-      if (id === "host-map") await mountHostMap(panels.get(id), hostMapCtx(show));
-      else await runMermaid(panels.get(id).querySelectorAll(".mermaid"));
+    const panel = panels.get(id);
+    if (id === "host-map" && !mapMounted) {
+      mapMounted = true;
+      try { await mountHostMap(panel, hostMapCtx(show)); } catch (err) { mapMounted = false; if (!quiet(err)) console.error(err); }
     }
+    // Mermaid needs a visible element to measure: diagrams render when their tab is shown (again after a theme change).
+    await runMermaid(panel.querySelectorAll(".mermaid"));
+    // A panel without controls is itself in the tab order, so keyboard users can reach (and scroll) its text.
+    if (panel.querySelector(FOCUSABLE)) panel.removeAttribute("tabindex");
+    else panel.tabIndex = 0;
   };
   bar.addEventListener("click", (e) => { const b = e.target.closest(".tab"); if (b) show(b.dataset.section); });
-  bar.addEventListener("keydown", (e) => {
-    const keys = { ArrowRight: 1, ArrowLeft: -1 };
-    if (!(e.key in keys)) return;
-    const tabs = [...bar.children];
-    const i = (tabs.findIndex((b) => b.dataset.section === currentTab) + keys[e.key] + tabs.length) % tabs.length;
-    show(tabs[i].dataset.section).then(() => tabs[i].focus());
-    e.preventDefault();
-  });
+  bar.addEventListener("keydown", (e) => onTabKey(e, [...bar.children], (t) => show(t.dataset.section)));
   return { show, panelOf: (node) => [...panels].find(([, p]) => p.contains(node))?.[0] };
 }
 
+/** Render the diagrams among nodes that are on screen and not drawn yet. */
 async function runMermaid(nodes) {
-  if (nodes.length) try { await mermaid.run({ nodes }); } catch (err) { console.error(err); }
+  const list = [...nodes].filter((n) => !n.hasAttribute("data-processed") && n.getClientRects().length);
+  if (list.length) try { await mermaid.run({ nodes: list }); } catch (err) { console.error(err); }
 }
 
 // ---------------------------------------------------------------- host map tab (hostmap.js)
@@ -329,9 +570,14 @@ const HOST_MAP_SECTION = "Host map";
 const hostMapIp = (m) => m.host ?? m.line_text.split(" | ")[1];
 /** What the interactive host map needs from the report page. */
 function hostMapCtx(show) {
+  const signal = reportCtrl?.signal ?? new AbortController().signal;
   return {
     captureId: currentReport.id,
-    api, escapeHtml, localTime, termTest, runMermaid,
+    api, errorText, escapeHtml, localTime, termTest, runMermaid, reduceMotion, announce,
+    /** Signal for the host map request: the report's, plus a time limit. */
+    timed: (ms) => timedSignal(signal, ms),
+    /** Try loading the map again (after an error). */
+    retry: () => show("host-map"),
     hiddenKinds: () => hidden,
     hostMark,
     todoFor: (ip) => marks.find((m) => m.kind === "todo" && m.capture_id === currentReport.id && m.section === HOST_MAP_SECTION && hostMapIp(m) === ip),
@@ -340,15 +586,14 @@ function hostMapCtx(show) {
       const res = await api("/api/marks", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ kind, host: kind === "todo" ? null : n.ip, capture_id: currentReport.id, section: HOST_MAP_SECTION, line_text: [HOST_MAP_SECTION, n.ip, n.name, n.owner ?? ""].map((x) => x.replace(/\s*\|\s*/g, " / ")).join(" | ") }),
+        body: JSON.stringify({ kind, host: kind === "todo" ? null : n.ip, capture_id: currentReport.id, section: HOST_MAP_SECTION, line_text: [HOST_MAP_SECTION, n.ip, n.name, n.owner ?? ""].map((x) => String(x ?? "").replace(/\s*\|\s*/g, " / ")).join(" | ") }),
       });
-      let err = null;
-      if (!res.ok) { err = `Could not save the mark (HTTP ${res.status})`; try { err = (await res.json()).error || err; } catch {} }
+      const err = res.ok ? null : await errorText(res, "Could not save the mark");
       await loadMarks();
       refreshMarks();
       return err;
     },
-    async unmark(id) { await removeMark(id); return null; },
+    async unmark(id) { return removeMark(id); },
     /** Search the report's tables for these addresses and open the tab that lists them. */
     async findInReport(q, all) {
       const bar = $("#report .search-bar");
@@ -358,7 +603,8 @@ function hostMapCtx(show) {
       setSearch(q);
       applyFilter();
       await show(all ? "conversations-explained" : "whos-who");
-      bar.scrollIntoView({ behavior: "smooth", block: "start" });
+      bar.scrollIntoView({ behavior: scrollBehavior(), block: "start" });
+      bar.querySelector(".sq").focus({ preventScroll: true });
     },
   };
 }
@@ -366,7 +612,10 @@ function hostMapCtx(show) {
 // ---------------------------------------------------------------- marks (whitelist, blacklist, to-do)
 // Whitelist / blacklist label a host (IP) in every report; a to-do marks one line of one report.
 let marks = [];
-async function loadMarks() { marks = await (await api("/api/marks")).json(); }
+async function loadMarks(signal) {
+  const list = await getJson("/api/marks", "the marks", { signal });
+  marks = Array.isArray(list) ? list : [];
+}
 
 /** Report sections whose rows get the mark controls. */
 const MARKABLE = new Set(["threats-and-red-flags", "things-worth-a-look", "whos-who", "contacted-without-a-dns-lookup", "conversations-explained"]);
@@ -397,27 +646,48 @@ function rowHosts(tr, section) {
 const hostMark = (ip) => marks.find((m) => m.host === ip && (m.kind === "whitelist" || m.kind === "blacklist"));
 const todoMark = (section, text) => marks.find((m) => m.kind === "todo" && m.capture_id === currentReport.id && m.section === section && m.line_text === text);
 
-/** Add a Marks column to every markable table; refreshMarks() then shows the current state. */
+/** Mark button content: the symbol is hidden from screen readers (the pressed state says it). */
+const MK_TEXT = { whitelist: ["✓", "White"], blacklist: ["⛔", "Black"], todo: ["☐", "To-do"] };
+const MK_TITLE = { whitelist: "Whitelist the host on this line (all captures)", blacklist: "Blacklist the host on this line (all captures)", todo: "Add this line to the to-do list" };
+function mkLabel(kind, done = false) {
+  const [sym, word] = MK_TEXT[kind];
+  return `<span aria-hidden="true">${kind === "todo" && done ? "☑" : sym}</span> ${word}`;
+}
+const markButtons = () => Object.keys(MK_TEXT).map((k) => `<button type="button" class="mk" data-kind="${k}" title="${MK_TITLE[k]}" aria-describedby="d-mk-${k}">${mkLabel(k)}</button>`).join("");
+
+/** Add a Marks column to every markable table; refreshMarks() then shows the current state.
+ *  All row text is read first and the cells added afterwards, so the layout is worked out once. */
 function decorateMarks(el) {
+  const jobs = [];
   for (const panel of el.querySelectorAll(".tab-panel")) {
     const section = panel.id.replace(/^panel-/, "");
     if (!MARKABLE.has(section)) continue;
     for (const table of panel.querySelectorAll("table")) {
-      const head = table.tHead?.rows[0];
-      if (head) { const th = document.createElement("th"); th.textContent = "Mark"; th.className = "mark-cell"; head.append(th); }
-      for (const tr of table.tBodies[0]?.rows ?? []) {
-        tr.dataset.section = section;
-        tr.dataset.text = rowText(tr);
-        tr.dataset.hosts = rowHosts(tr, section).join(" ");
-        const td = document.createElement("td");
-        td.className = "mark-cell";
-        td.innerHTML = `<div class="mark-btns"><button type="button" class="mk" data-kind="whitelist" title="Whitelist the host on this line (all captures)">✓ White</button><button type="button" class="mk" data-kind="blacklist" title="Blacklist the host on this line (all captures)">⛔ Black</button><button type="button" class="mk" data-kind="todo" title="Add this line to the to-do list">☐ To-do</button></div><div class="mark-tags"></div><div class="mark-pick" hidden></div>`;
-        tr.append(td);
-      }
+      const rows = [...(table.tBodies[0]?.rows ?? [])].map((tr) => ({ tr, text: rowText(tr), hosts: rowHosts(tr, section) }));
+      jobs.push({ head: table.tHead?.rows[0], rows, section });
     }
   }
-  el.addEventListener("click", onMarkClick);
+  for (const { head, rows, section } of jobs) {
+    if (head) { const th = document.createElement("th"); th.textContent = "Mark"; th.className = "mark-cell"; th.scope = "col"; head.append(th); }
+    for (const { tr, text, hosts } of rows) {
+      tr.dataset.section = section;
+      tr.dataset.text = text;
+      tr.dataset.hosts = hosts.join(" ");
+      const td = document.createElement("td");
+      td.className = "mark-cell";
+      td.innerHTML = `<div class="mark-btns">${markButtons()}</div><div class="mark-tags"></div><div class="mark-pick" hidden></div>`;
+      tr.append(td);
+    }
+  }
   refreshMarks(el);
+}
+
+/** Selector for a focused mark control, so focus can come back after its row is rebuilt. */
+function markControl(el) {
+  if (el.matches(".mk")) return `.mk[data-kind="${el.dataset.kind}"]`;
+  if (el.matches(".pick")) return `.pick[data-host="${CSS.escape(el.dataset.host)}"]`;
+  for (const s of [".pick-all", ".pick-close"]) if (el.matches(s)) return s;
+  return null;
 }
 
 /** Show each row's marks: pressed buttons and tags. */
@@ -432,8 +702,9 @@ function refreshMarks(el = $("#report")) {
       b.classList.toggle("on", has[k]);
       b.setAttribute("aria-pressed", String(has[k]));
       b.disabled = k !== "todo" && !hosts.length;
-      if (b.disabled) b.title = "No IP address on this line";
-      if (!b.classList.contains("armed")) b.textContent = { whitelist: "✓ White", blacklist: "⛔ Black", todo: todo?.done_UTC ? "☑ To-do" : "☐ To-do" }[k];
+      b.title = b.disabled ? "No IP address on this line" : MK_TITLE[k];
+      const lbl = `${k}:${!!todo?.done_UTC}`;
+      if (!b.classList.contains("armed") && b.dataset.lbl !== lbl) { b.innerHTML = mkLabel(k, !!todo?.done_UTC); b.dataset.lbl = lbl; }
     }
     if (!tr.querySelector(".mark-pick").hidden) renderPick(tr);
     tr.dataset.marks = Object.keys(has).filter((k) => has[k]).join(" ");
@@ -449,7 +720,6 @@ function refreshMarks(el = $("#report")) {
 // ---------------------------------------------------------------- Whitelist / Blacklist / To-do tabs in a report
 const MARK_TABS = [["whitelist", "Whitelist", "on the whitelist"], ["blacklist", "Blacklist", "on the blacklist"], ["todo", "To-do", "on the to-do list"]];
 
-/** Add the three tab sections (before the license footer) so buildTabs turns them into tabs. */
 /** Reports made before evidence links were written as [text](url): turn a web address that is the whole
  *  Evidence cell into a link (https only, opened in a new tab). */
 function linkEvidence(el) {
@@ -470,6 +740,7 @@ function linkEvidence(el) {
   }
 }
 
+/** Add the three tab sections (before the license footer) so buildTabs turns them into tabs. */
 function addMarkSections(el) {
   const footer = [...el.children].reverse().find((n) => n.nodeName === "HR");
   for (const [kind, title] of MARK_TABS) {
@@ -483,38 +754,62 @@ function addMarkSections(el) {
   }
 }
 
+/** Report tables scroll sideways on their own instead of widening the page. */
+function wrapTables(el) {
+  for (const table of el.querySelectorAll(":scope > table")) {
+    const w = document.createElement("div");
+    w.className = "tw";
+    table.before(w);
+    w.append(table);
+  }
+}
+
 /** Fill each tab with copies of this report's rows that carry that mark, grouped by the section they come from.
  *  The copies keep their Mark buttons; the filter never hides them. */
 function renderMarkTabs(el) {
   for (const box of el.querySelectorAll(".mark-list")) {
     const kind = box.dataset.kind;
-    // Keep an open address chooser open across the rebuild.
+    // Keep an open address chooser open, and the focused control focused, across the rebuild.
     const open = new Set([...box.querySelectorAll("tr.mark-copy")].filter((tr) => !tr.querySelector(".mark-pick").hidden).map((tr) => `${tr.dataset.section}\n${tr.dataset.text}\n${tr.querySelector(".mark-pick").dataset.kind}`));
+    const act = box.contains(document.activeElement) ? document.activeElement : null;
+    const actRow = act?.closest("tr");
+    const actKey = actRow && `${actRow.dataset.section}\n${actRow.dataset.text}`;
+    const actSel = act && markControl(act);
     box.innerHTML = "";
     const rows = [...el.querySelectorAll("tr[data-section]:not(.mark-copy)")].filter((tr) => (tr.dataset.marks || "").split(" ").includes(kind));
     if (!rows.length) {
       box.innerHTML = `<p><em>Nothing in this report is ${MARK_TABS.find(([k]) => k === kind)[2]}.</em></p>`;
-      continue;
-    }
-    for (const section of MARKABLE) {
-      const list = rows.filter((tr) => tr.dataset.section === section);
-      if (!list.length) continue;
-      const h = document.createElement("h3");
-      h.textContent = SECTION_NAME[section];
-      const table = document.createElement("table");
-      table.append(list[0].closest("table").tHead.cloneNode(true), document.createElement("tbody"));
-      for (const tr of list) {
-        const c = tr.cloneNode(true);
-        c.classList.add("mark-copy");
-        c.classList.remove("flash");
-        c.hidden = false;
-        const pick = c.querySelector(".mark-pick");
-        const key = `${c.dataset.section}\n${c.dataset.text}\n${pick.dataset.kind}`;
-        pick.hidden = !open.has(key);
-        if (!pick.hidden) renderPick(c);
-        table.tBodies[0].append(c);
+    } else {
+      for (const section of MARKABLE) {
+        const list = rows.filter((tr) => tr.dataset.section === section);
+        if (!list.length) continue;
+        const h = document.createElement("h3");
+        h.textContent = SECTION_NAME[section];
+        const table = document.createElement("table");
+        table.append(list[0].closest("table").tHead.cloneNode(true), document.createElement("tbody"));
+        for (const tr of list) {
+          const c = tr.cloneNode(true);
+          c.classList.add("mark-copy");
+          c.classList.remove("flash");
+          c.removeAttribute("tabindex");
+          c.hidden = false;
+          const pick = c.querySelector(".mark-pick");
+          const key = `${c.dataset.section}\n${c.dataset.text}\n${pick.dataset.kind}`;
+          pick.hidden = !open.has(key);
+          if (!pick.hidden) renderPick(c);
+          table.tBodies[0].append(c);
+        }
+        const w = document.createElement("div");
+        w.className = "tw";
+        w.append(table);
+        box.append(h, w);
       }
-      box.append(h, table);
+    }
+    if (act && !act.isConnected) {
+      const row = [...box.querySelectorAll("tr.mark-copy")].find((tr) => `${tr.dataset.section}\n${tr.dataset.text}` === actKey);
+      const again = row && actSel && row.querySelector(actSel);
+      if (again) again.focus({ preventScroll: true });
+      else focusHeading(box.closest(".tab-panel")?.querySelector("h2"));
     }
   }
 }
@@ -523,22 +818,24 @@ function renderMarkTabs(el) {
 // Hides rows that carry a mark; all off (show everything) by default. Remembered in this browser for every report.
 const FILTER_KINDS = [["whitelist", "Hide whitelisted"], ["blacklist", "Hide blacklisted"], ["todo", "Hide to-do"]];
 let hidden = new Set();
-try { hidden = new Set(JSON.parse(localStorage.getItem("markFilter") || "[]").filter((k) => FILTER_KINDS.some(([f]) => f === k))); } catch {}
+try { hidden = new Set(JSON.parse(store.get("markFilter") || "[]").filter((k) => FILTER_KINDS.some(([f]) => f === k))); } catch {}
 
 /** The filter bar, placed above the tabs. */
 function filterBar() {
   const bar = document.createElement("div");
   bar.className = "mark-filter";
-  bar.innerHTML = `<span>Filter:</span>` + FILTER_KINDS.map(([k, label]) =>
+  bar.setAttribute("role", "group");
+  bar.setAttribute("aria-label", "Mark filter");
+  bar.innerHTML = `<span aria-hidden="true">Filter:</span>` + FILTER_KINDS.map(([k, label]) =>
     `<button type="button" class="mf" data-kind="${k}" aria-pressed="${hidden.has(k)}">${label}</button>`).join("") +
-    `<button type="button" class="mf-all" title="Hide all three">Hide all</button><button type="button" class="mf-none" title="Show everything">Show all</button><span class="mf-note"></span>`;
+    `<button type="button" class="mf-all">Hide all</button><button type="button" class="mf-none">Show all</button><span class="mf-note" role="status"></span>`;
   bar.addEventListener("click", (e) => {
     const b = e.target.closest("button");
     if (!b) return;
     if (b.classList.contains("mf")) hidden.has(b.dataset.kind) ? hidden.delete(b.dataset.kind) : hidden.add(b.dataset.kind);
     else if (b.classList.contains("mf-all")) hidden = new Set(FILTER_KINDS.map(([k]) => k));
     else if (b.classList.contains("mf-none")) hidden.clear();
-    try { localStorage.setItem("markFilter", JSON.stringify([...hidden])); } catch {}
+    store.set("markFilter", JSON.stringify([...hidden]));
     applyFilter();
   });
   return bar;
@@ -548,7 +845,8 @@ function filterBar() {
 // In the report (default): rows whose text has any / all of the terms, case-insensitive. An IP address term
 // matches only that whole address (10.0.0.1 does not match 10.0.0.15). "Search raw packets" asks the server
 // to run the same terms over the capture file itself.
-const search = { q: "", terms: [], mode: localStorage.getItem("searchMode") === "all" ? "all" : "any" };
+const search = { q: "", terms: [], mode: store.get("searchMode") === "all" ? "all" : "any" };
+let searchCtrl = null;
 
 function termTest(t) {
   const esc = t.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -568,14 +866,15 @@ function rowMatches(tr) {
 /** The search bar, placed above the mark filter, with the raw-packet results box under it. */
 function searchBar() {
   const wrap = document.createElement("div");
-  wrap.innerHTML = `<div class="search-bar"><span>Search:</span>
-    <input type="search" class="sq" placeholder="Words or IP addresses, separated by spaces" aria-label="Search words or IP addresses">
-    <button type="button" class="sm" data-mode="any" title="Rows with at least one of the words">Any word</button>
-    <button type="button" class="sm" data-mode="all" title="Rows with every one of the words">All words</button>
-    <button type="button" class="sp" title="Search the packets in the capture file itself (runs on the server)">Search raw packets</button>
-    <button type="button" class="sc">Clear</button><span class="sq-note"></span></div>
+  wrap.innerHTML = `<div class="search-bar" role="search"><label for="report-q">Search:</label>
+    <input type="search" id="report-q" class="sq" placeholder="Words or IP addresses, separated by spaces">
+    <button type="button" class="sm" data-mode="any" title="Rows with at least one of the words" aria-describedby="d-sm-any">Any word</button>
+    <button type="button" class="sm" data-mode="all" title="Rows with every one of the words" aria-describedby="d-sm-all">All words</button>
+    <button type="button" class="sp" title="Search the packets in the capture file itself (runs on the server)" aria-describedby="d-sp">Search raw packets</button>
+    <button type="button" class="sc">Clear</button><span class="sq-note" role="status"></span></div>
     <div class="packet-results" hidden></div>`;
   const input = wrap.querySelector(".sq");
+  const results = wrap.querySelector(".packet-results");
   input.value = search.q;
   const modes = () => wrap.querySelectorAll(".sm").forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.mode === search.mode)));
   modes();
@@ -587,42 +886,66 @@ function searchBar() {
     if (!b) return;
     if (b.classList.contains("sm")) {
       search.mode = b.dataset.mode;
-      try { localStorage.setItem("searchMode", search.mode); } catch {}
+      store.set("searchMode", search.mode);
       modes();
       applyFilter();
     } else if (b.classList.contains("sc")) {
       input.value = "";
       setSearch("");
-      wrap.querySelector(".packet-results").hidden = true;
+      searchCtrl?.abort();
+      results.hidden = true;
       applyFilter();
-    } else if (b.classList.contains("sp")) searchPackets(input.value, wrap.querySelector(".packet-results"), b);
-    else if (b.classList.contains("pr-close")) wrap.querySelector(".packet-results").hidden = true;
+      input.focus();
+    } else if (b.classList.contains("sp")) searchPackets(input.value, results, b);
+    else if (b.classList.contains("pr-close")) {
+      results.hidden = true;
+      wrap.querySelector(".sp").focus();
+    }
   });
   return wrap;
 }
 
+/** Results box head line with a Close button. */
+const prHead = (html) => `<p class="pr-head">${html} <button type="button" class="pr-close">Close</button></p>`;
+
 async function searchPackets(q, box, btn) {
   box.hidden = false;
-  if (!q.trim()) { box.innerHTML = `<p class="pr-head">Type a word or IP address first. <button type="button" class="pr-close">Close</button></p>`; return; }
+  if (!q.trim()) { box.innerHTML = prHead("Type a word or IP address first."); announce("Type a word or IP address first."); return; }
+  searchCtrl?.abort();
+  const ctrl = new AbortController();
+  searchCtrl = ctrl;
   btn.disabled = true;
   box.innerHTML = `<p class="pr-head">Searching the packets in the capture file…</p>`;
+  announce("Searching the packets in the capture file.");
   try {
-    const res = await api(`/api/captures/${currentReport.id}/packets?${new URLSearchParams({ q, mode: search.mode })}`);
-    const data = await res.json();
-    if (!res.ok) { box.innerHTML = `<p class="pr-head">${escapeHtml(data.error || "Search failed.")} <button type="button" class="pr-close">Close</button></p>`; return; }
+    // The server stops a search after 120 s; the browser gives up a little later.
+    const res = await api(`/api/captures/${currentReport.id}/packets?${new URLSearchParams({ q, mode: search.mode })}`, { signal: timedSignal(ctrl.signal, 130000) });
+    let data = null;
+    try { data = await res.json(); } catch {}
+    if (ctrl !== searchCtrl) return;
+    if (!res.ok || !data || !Array.isArray(data.packets)) {
+      const msg = (data && typeof data.error === "string" && data.error) || `Search failed (HTTP ${res.status}).`;
+      box.innerHTML = prHead(escapeHtml(msg));
+      announce(msg);
+      return;
+    }
     const n = data.packets.length;
     const head = n
-      ? `${data.more ? `More than ${data.limit} packets match; showing the first ${data.limit}.` : `${n} packet${n === 1 ? " matches" : "s match"}.`}`
+      ? `${data.more ? `More than ${num(data.limit)} packets match; showing the first ${num(data.limit)}.` : `${n} packet${n === 1 ? " matches" : "s match"}.`}`
       : "No packets match.";
     const slow = data.timed_out ? " The search took too long and was stopped; the list may be incomplete." : "";
-    box.innerHTML = `<p class="pr-head"><strong>Raw packets</strong> (${search.mode === "all" ? "all words" : "any word"}: ${escapeHtml(q.trim())}): ${head}${slow} <button type="button" class="pr-close">Close</button></p>` +
-      (n ? `<div class="pr-scroll"><table><thead><tr><th>No.</th><th>Time</th><th>Source</th><th>Destination</th><th>Protocol</th><th>Length</th><th>Info</th></tr></thead><tbody>${
-        data.packets.map((p) => `<tr><td>${p.no}</td><td>${localTime(p.time_UTC)}</td><td>${escapeHtml(p.src)}</td><td>${escapeHtml(p.dst)}</td><td>${escapeHtml(p.proto)}</td><td>${p.len}</td><td>${escapeHtml(p.info)}</td></tr>`).join("")
+    box.innerHTML = prHead(`<strong>Raw packets</strong> (${search.mode === "all" ? "all words" : "any word"}: ${escapeHtml(q.trim())}): ${head}${slow}`) +
+      (n ? `<div class="pr-scroll"><table><thead><tr><th scope="col">No.</th><th scope="col">Time</th><th scope="col">Source</th><th scope="col">Destination</th><th scope="col">Protocol</th><th scope="col">Length</th><th scope="col">Info</th></tr></thead><tbody>${
+        data.packets.map((p) => `<tr><td>${numText(p.no)}</td><td>${localTime(p.time_UTC)}</td><td>${escapeHtml(p.src)}</td><td>${escapeHtml(p.dst)}</td><td>${escapeHtml(p.proto)}</td><td>${numText(p.len)}</td><td>${escapeHtml(p.info)}</td></tr>`).join("")
       }</tbody></table></div>` : "");
-  } catch {
-    box.innerHTML = `<p class="pr-head">Search failed. <button type="button" class="pr-close">Close</button></p>`;
+    announce(`Raw packets: ${head}${slow}`);
+  } catch (err) {
+    if (err instanceof LoginRequired || (ctrl.signal.aborted && ctrl !== searchCtrl) || err?.name === "AbortError") return;
+    const msg = err?.name === "TimeoutError" ? "The search took too long and was stopped." : "Search failed (network error).";
+    box.innerHTML = prHead(msg);
+    announce(msg);
   } finally {
-    btn.disabled = false;
+    if (ctrl === searchCtrl) { searchCtrl = null; btn.disabled = false; }
   }
 }
 
@@ -648,10 +971,12 @@ function applyFilter(el = $("#report")) {
     }
   }
   const sn = el.querySelector(".search-bar .sq-note");
-  if (sn) sn.textContent = search.terms.length ? `${matched} matching row${matched === 1 ? "" : "s"} in this report` : "";
+  const snText = search.terms.length ? `${matched} matching row${matched === 1 ? "" : "s"} in this report` : "";
+  if (sn && sn.textContent !== snText) sn.textContent = snText;
   for (const b of el.querySelectorAll(".mark-filter .mf")) b.setAttribute("aria-pressed", String(hidden.has(b.dataset.kind)));
   const note = el.querySelector(".mark-filter .mf-note");
-  if (note) note.textContent = hidden.size ? `${off} row${off === 1 ? "" : "s"} hidden` : "Showing everything";
+  const noteText = hidden.size ? `${off} row${off === 1 ? "" : "s"} hidden` : "Showing everything";
+  if (note && note.textContent !== noteText) note.textContent = noteText;
   for (const tab of el.querySelectorAll(".tabs .tab")) {
     const sec = tab.dataset.section;
     if (NO_COUNT.has(sec)) continue;
@@ -662,22 +987,35 @@ function applyFilter(el = $("#report")) {
   refreshHostMap();
 }
 
+/** The report row for a section and line (the original, not a copy in the mark tabs). */
+const findRow = (section, text) => [...$("#report").querySelectorAll("tr[data-section]:not(.mark-copy)")].find((r) => r.dataset.section === section && r.dataset.text === text);
+
 async function addMark(tr, kind, host) {
+  const { section, text } = tr.dataset;
   const res = await api("/api/marks", {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ kind, host, capture_id: currentReport.id, section: tr.dataset.section, line_text: tr.dataset.text }),
+    body: JSON.stringify({ kind, host, capture_id: currentReport.id, section, line_text: text }),
   });
-  if (!res.ok) { let m = `Could not save the mark (HTTP ${res.status})`; try { m = (await res.json()).error || m; } catch {} ; alertLine(tr, m); }
+  const err = res.ok ? null : await errorText(res, "Could not save the mark");
   await loadMarks();
   refreshMarks();
+  // After the refresh, which rewrites the tags.
+  if (err) alertLine(findRow(section, text), err);
 }
+/** Returns an error message or null. */
 async function removeMark(id) {
-  await api(`/api/marks/${id}`, { method: "DELETE" });
+  const res = await api(`/api/marks/${id}`, { method: "DELETE" });
+  const err = res.ok ? null : await errorText(res, "Could not remove the mark");
   await loadMarks();
   refreshMarks();
+  if (err) announce(err);
+  return err;
 }
-function alertLine(tr, msg) { tr.querySelector(".mark-tags").insertAdjacentHTML("beforeend", `<span class="error">${escapeHtml(msg)}</span>`); }
+function alertLine(tr, msg) {
+  tr?.querySelector(".mark-tags")?.insertAdjacentHTML("beforeend", `<span class="error">${escapeHtml(msg)}</span>`);
+  announce(msg);
+}
 
 /** Mark buttons: set a mark; on a set mark, the first click arms "Remove?" and the second within 5 s removes it. */
 async function onMarkClick(e) {
@@ -703,6 +1041,8 @@ async function onMarkClick(e) {
     if (!b.classList.contains("armed")) {
       b.classList.add("armed");
       b.textContent = "Remove?";
+      delete b.dataset.lbl;
+      announce("Press again within 5 seconds to remove the mark.");
       setTimeout(() => { b.classList.remove("armed"); refreshMarks(); }, 5000);
       return;
     }
@@ -712,93 +1052,134 @@ async function onMarkClick(e) {
   }
   return kind === "todo" ? addMark(tr, kind) : addMark(tr, kind, hosts[0]);
 }
+$("#report").addEventListener("click", (e) => {
+  onMarkClick(e).catch((err) => { if (!quiet(err)) announce(failText(err, "Saving the mark")); });
+});
 
 /** The address chooser: one toggle per address (lit while on this list), All, and Close. */
 function renderPick(tr) {
   const box = tr.querySelector(".mark-pick");
   const kind = box.dataset.kind;
   const hosts = tr.dataset.hosts.split(" ");
+  const act = box.contains(document.activeElement) ? markControl(document.activeElement) : null;
   box.innerHTML = `<small>${kind === "whitelist" ? "Whitelist" : "Blacklist"} addresses (click to add or remove):</small>` +
     hosts.map((h) => {
       const m = hostMark(h);
       const on = m?.kind === kind;
       const other = m && !on ? ` title="Now on the ${m.kind}; clicking moves it"` : "";
-      return `<button type="button" class="btn pick${on ? ` on ${kind}` : ""}" data-host="${escapeHtml(h)}" aria-pressed="${on}"${other}>${on ? (kind === "whitelist" ? "✓ " : "⛔ ") : ""}${escapeHtml(h)}</button>`;
+      return `<button type="button" class="btn pick${on ? ` on ${kind}` : ""}" data-host="${escapeHtml(h)}" aria-pressed="${on}"${other}>${on ? `<span aria-hidden="true">${kind === "whitelist" ? "✓" : "⛔"}</span> ` : ""}${escapeHtml(h)}</button>`;
     }).join("") +
     `<button type="button" class="btn pick-all">All</button><button type="button" class="btn pick-close">Close</button>`;
+  if (act) box.querySelector(act)?.focus({ preventScroll: true });
 }
 
 async function onPickClick(pb) {
   const tr = pb.closest("tr");
   const box = tr.querySelector(".mark-pick");
   const kind = box.dataset.kind;
-  if (pb.classList.contains("pick-close")) { box.hidden = true; return; }
+  if (pb.classList.contains("pick-close")) {
+    box.hidden = true;
+    tr.querySelector(`.mk[data-kind="${kind}"]`)?.focus();
+    return;
+  }
   const hosts = pb.classList.contains("pick-all") ? tr.dataset.hosts.split(" ").filter((h) => hostMark(h)?.kind !== kind) : [pb.dataset.host];
   box.querySelectorAll("button").forEach((x) => (x.disabled = true));
   if (!pb.classList.contains("pick-all") && hostMark(pb.dataset.host)?.kind === kind) await removeMark(hostMark(pb.dataset.host).id);
   else for (const h of hosts) await addMark(tr, kind, h);
 }
 
-/** Open the tab holding a marked line, scroll to it and flash it. */
+/** Open the tab holding a marked line, scroll to it, flash it and move focus to it. */
 async function focusMark(id, tabs) {
   const m = marks.find((x) => x.id === id);
   if (!m) return;
   if (m.section === HOST_MAP_SECTION) {
     await tabs?.show("host-map");
-    selectHost(hostMapIp(m));
+    selectHost(hostMapIp(m), true);
     return;
   }
-  const tr = [...$("#report").querySelectorAll("tr[data-section]:not(.mark-copy)")].find((r) => r.dataset.section === m.section && (m.kind === "todo" ? r.dataset.text === m.line_text : r.dataset.hosts.split(" ").includes(m.host)))
-    ?? [...$("#report").querySelectorAll("tr[data-section]:not(.mark-copy)")].find((r) => m.host && r.dataset.hosts.split(" ").includes(m.host));
+  const rows = [...$("#report").querySelectorAll("tr[data-section]:not(.mark-copy)")];
+  const tr = rows.find((r) => r.dataset.section === m.section && (m.kind === "todo" ? r.dataset.text === m.line_text : r.dataset.hosts.split(" ").includes(m.host)))
+    ?? rows.find((r) => m.host && r.dataset.hosts.split(" ").includes(m.host));
   if (!tr) return;
   tr.hidden = false; // a line opened from the Lists page shows even if the filter hides its kind
   await tabs?.show(tabs.panelOf(tr));
-  tr.scrollIntoView({ behavior: "smooth", block: "center" });
+  tr.scrollIntoView({ behavior: scrollBehavior(), block: "center" });
+  tr.tabIndex = -1;
+  tr.focus({ preventScroll: true });
   tr.classList.add("flash");
   setTimeout(() => tr.classList.remove("flash"), 2500);
 }
 
-async function showReport(id, fetchIt = true, markId = null) {
-  if (fetchIt) {
-    const res = await api(`/api/captures/${id}/report`);
-    if (!res.ok) { location.hash = ""; return; }
-    currentReport = { id, ...(await res.json()) };
+async function showReport(id, markId = null, moveFocus = false) {
+  reportCtrl?.abort();
+  searchCtrl?.abort();
+  const ctrl = new AbortController();
+  reportCtrl = ctrl;
+  const signal = timedSignal(ctrl.signal, 30000);
+  try {
+    const res = await api(`/api/captures/${id}/report`, { signal });
+    if (!res.ok) throw new Error(await errorText(res, "Could not open the report"));
+    const body = await res.json();
+    if (ctrl !== reportCtrl) return;
+    currentReport = { id, ...body };
     forgetHostMap(id); // a re-run may have replaced it
     currentTab = null; // a newly opened report starts on the first tab (Summary)
     setSearch(""); // and with no search
-    await loadMarks();
+    await loadMarks(signal);
+  } catch (err) {
+    if (err instanceof LoginRequired || ctrl !== reportCtrl || (err?.name === "AbortError" && ctrl.signal.aborted)) return;
+    const notice = failText(err, "Opening the report");
+    listNotice = notice;
+    // A one-off notice: clear it after a while so it does not stay above the list for good.
+    setTimeout(() => { if (listNotice === notice) { listNotice = ""; showListMessage(); } }, 20000);
+    location.hash = "";
+    return;
   }
-  $("#lists-view").hidden = true;
-  $("#login-view").hidden = true;
-  $("#logout").hidden = false; $("#lists-link").hidden = false;
-  $("#list-view").hidden = true;
-  $("#report-view").hidden = false;
+  if (ctrl !== reportCtrl) return;
+  unmountHostMap();
+  showView("report-view");
   $("#download").href = `/api/captures/${currentReport.id}/report.md`;
   $("#rerun").disabled = false;
   const el = $("#report");
-  el.innerHTML = marked.parse(currentReport.markdown);
+  el.classList.remove("cv");
+  headingIds.clear();
+  el.innerHTML = marked.parse(String(currentReport.markdown ?? ""));
+  for (const th of el.querySelectorAll("th:not([scope])")) th.scope = "col";
+  wrapTables(el);
   linkEvidence(el);
   addMarkSections(el);
   const tabs = buildTabs(el);
+  currentTabs = tabs;
   el.querySelector(".tabs")?.before(searchBar(), filterBar());
   decorateMarks(el);
-  // In-report anchors must not change the route; a link into another tab opens that tab first.
-  el.querySelectorAll('a[href^="#"]').forEach((a) => a.addEventListener("click", async (e) => {
-    e.preventDefault();
-    const target = document.getElementById(a.getAttribute("href").slice(1));
-    if (!target) return;
-    const sec = tabs?.panelOf(target);
-    if (sec) await tabs.show(sec);
-    target.scrollIntoView({ behavior: "smooth" });
-  }));
+  // Row text is read; from now on tables further down a tab may skip rendering until scrolled near.
+  el.classList.add("cv");
   // Diagrams outside any tab (none today) render straight away.
-  const loose = [...el.querySelectorAll(".mermaid")].filter((n) => !n.closest(".tab-panel"));
-  if (loose.length) try { await mermaid.run({ nodes: loose }); } catch (err) { console.error(err); }
+  await runMermaid([...el.querySelectorAll(".mermaid")].filter((n) => !n.closest(".tab-panel")));
   if (tabs) await tabs.show(currentTab);
+  if (ctrl !== reportCtrl) return;
   if (markId) await focusMark(markId, tabs);
+  else if (moveFocus) {
+    window.scrollTo(0, 0);
+    focusHeading(el.querySelector("h1") ?? el);
+  }
 }
+// In-report anchors must not change the route; a link into another tab opens that tab first.
+$("#report").addEventListener("click", async (e) => {
+  const a = e.target.closest('a[href^="#"]');
+  if (!a) return;
+  e.preventDefault();
+  const el = $("#report");
+  const target = el.querySelector(`#${CSS.escape(a.getAttribute("href").slice(1))}`);
+  if (!target) return;
+  const sec = currentTabs?.panelOf(target);
+  if (sec) await currentTabs.show(sec);
+  target.scrollIntoView({ behavior: scrollBehavior() });
+  focusHeading(target);
+});
 
 // ---------------------------------------------------------------- lists page
+const LIST_KINDS = { whitelist: "Whitelisted hosts", blacklist: "Blacklisted hosts", todo: "To-do lines" };
 let listTab = "whitelist";
 /** The saved line text, with evidence links to the lookup providers (VirusTotal, AbuseIPDB) made clickable again.
  *  Only these https hosts are linked; anything else from the capture stays plain text. */
@@ -812,37 +1193,95 @@ function linkProviders(text) {
   return out + escapeHtml(String(text ?? "").slice(last));
 }
 
-async function showLists() {
-  await loadMarks();
-  $("#login-view").hidden = true;
-  $("#logout").hidden = false; $("#lists-link").hidden = false;
-  $("#list-view").hidden = true;
-  $("#report-view").hidden = true;
-  $("#lists-view").hidden = false;
-  const kinds = [["whitelist", "Whitelist"], ["blacklist", "Blacklist"], ["todo", "To-do"]];
-  $("#lists-tabs").innerHTML = kinds.map(([k, label]) => `<button type="button" class="tab" role="tab" data-kind="${k}" aria-selected="${k === listTab}">${label} (${marks.filter((m) => m.kind === k).length})</button>`).join("");
+function setListsMsg(msg, isError = false) {
+  const p = $("#lists-msg");
+  p.classList.toggle("error", isError);
+  p.textContent = msg;
+}
+
+async function showLists(moveFocus = false) {
+  try {
+    await loadMarks();
+  } catch (err) {
+    if (quiet(err)) return;
+    showView("lists-view");
+    setListsMsg(failText(err, "Loading the lists"), true);
+    return;
+  }
+  showView("lists-view");
+  setListsMsg("");
+  renderLists();
+  if (moveFocus) { window.scrollTo(0, 0); focusHeading($("#lists-h")); }
+}
+function updateListCounts() {
+  for (const k of Object.keys(LIST_KINDS)) $(`#ltab-${k} .n`).textContent = `(${marks.filter((m) => m.kind === k).length})`;
+}
+const EMPTY_LIST = `<tr><td colspan="7">Nothing on this list yet. Use the Mark column in a report's Threats, Who's who, Contacted without a DNS lookup, Conversations explained or Things worth a look tab.</td></tr>`;
+/** Only the selected list's rows are rebuilt; the tabs stay (and keep focus). */
+function renderLists() {
+  for (const k of Object.keys(LIST_KINDS)) {
+    const t = $(`#ltab-${k}`), on = k === listTab;
+    t.setAttribute("aria-selected", String(on));
+    t.tabIndex = on ? 0 : -1;
+  }
+  updateListCounts();
+  $("#lists-panel").setAttribute("aria-labelledby", `ltab-${listTab}`);
+  const table = $("#lists-table");
+  table.caption.textContent = LIST_KINDS[listTab];
   const rows = marks.filter((m) => m.kind === listTab);
   const capture = (m) => `${escapeHtml(m.capture_name)}${m.report_exists ? "" : " <small>(capture deleted)</small>"}`;
-  const open = (m) => (m.report_exists ? `<a class="btn" href="#report/${m.capture_id}/mark/${m.id}">Open line</a> ` : "");
-  const note = (m) => `<textarea class="note" rows="2" maxlength="65000" data-id="${m.id}" placeholder="Add a note">${escapeHtml(m.note ?? "")}</textarea>`;
-  const remove = (m) => `<button type="button" class="btn rm" data-id="${m.id}">Remove</button>`;
-  const head = listTab === "todo"
-    ? "<tr><th>Done</th><th>Line</th><th>Section</th><th>Capture</th><th>Marked</th><th>Note</th><th></th></tr>"
-    : "<tr><th>Host</th><th>Line it was marked on</th><th>Section</th><th>Capture</th><th>Marked</th><th>Note</th><th></th></tr>";
-  const body = rows.map((m) => `<tr>${listTab === "todo"
-    ? `<td><label class="done"><input type="checkbox" data-id="${m.id}" ${m.done_UTC ? "checked" : ""}> ${m.done_UTC ? localTime(m.done_UTC) : ""}</label></td>`
-    : `<td><code>${escapeHtml(m.host)}</code></td>`}<td class="line">${linkProviders(m.line_text)}</td><td>${escapeHtml(SECTION_NAME[m.section] ?? m.section)}</td><td>${capture(m)}</td><td>${localTime(m.created_UTC)}</td><td>${note(m)}</td><td class="actions">${open(m)}${remove(m)}</td></tr>`).join("");
-  $("#lists-table").innerHTML = `<thead>${head}</thead><tbody>${body || `<tr><td colspan="7">Nothing on this list yet. Use the Mark column in a report's Threats, Who's who, Contacted without a DNS lookup, Conversations explained or Things worth a look tab.</td></tr>`}</tbody>`;
-  $("#lists-table").querySelectorAll("textarea.note").forEach(growNote);
+  const open = (m) => (m.report_exists ? `<a class="btn" href="#report/${num(m.capture_id)}/mark/${num(m.id)}">Open line</a> ` : "");
+  const note = (m) => `<textarea class="note" rows="2" maxlength="65000" data-id="${num(m.id)}" placeholder="Add a note" aria-label="Note">${escapeHtml(m.note ?? "")}</textarea>`;
+  const remove = (m) => `<button type="button" class="btn rm" data-id="${num(m.id)}">Remove</button>`;
+  const th = (cells) => `<tr>${cells.map((c) => `<th scope="col">${c}</th>`).join("")}</tr>`;
+  table.tHead.innerHTML = listTab === "todo"
+    ? th(["Done", "Line", "Section", "Capture", "Marked", "Note", '<span class="visually-hidden">Actions</span>'])
+    : th(["Host", "Line it was marked on", "Section", "Capture", "Marked", "Note", '<span class="visually-hidden">Actions</span>']);
+  table.tBodies[0].innerHTML = rows.map((m) => `<tr data-id="${num(m.id)}">${listTab === "todo"
+    ? `<td><label class="done"><input type="checkbox" data-id="${num(m.id)}" aria-label="Done"${m.done_UTC ? " checked" : ""}> <span class="when">${m.done_UTC ? localTime(m.done_UTC) : ""}</span></label></td>`
+    : `<td><code>${escapeHtml(m.host)}</code></td>`}<td class="line">${linkProviders(m.line_text)}</td><td>${escapeHtml(SECTION_NAME[m.section] ?? m.section)}</td><td>${capture(m)}</td><td>${localTime(m.created_UTC)}</td><td>${note(m)}</td><td class="actions">${open(m)}${remove(m)}</td></tr>`).join("") || EMPTY_LIST;
+  table.querySelectorAll("textarea.note").forEach(growNote);
 }
 /** Notes grow with their text (multi-line); the box can also be dragged taller. */
 function growNote(t) { t.style.height = "auto"; t.style.height = `${t.scrollHeight + 2}px`; }
 $("#lists-table").addEventListener("input", (e) => { if (e.target.matches("textarea.note")) growNote(e.target); });
-$("#lists-tabs").onclick = (e) => { const b = e.target.closest(".tab"); if (b) { listTab = b.dataset.kind; showLists(); } };
+$("#lists-tabs").addEventListener("click", (e) => {
+  const b = e.target.closest(".tab");
+  if (!b || b.dataset.kind === listTab) return;
+  listTab = b.dataset.kind;
+  setListsMsg("");
+  renderLists();
+});
+$("#lists-tabs").addEventListener("keydown", (e) => onTabKey(e, [...$("#lists-tabs").querySelectorAll('[role="tab"]')], (t) => {
+  listTab = t.dataset.kind;
+  setListsMsg("");
+  renderLists();
+}));
+async function patchMark(id, body) {
+  const res = await api(`/api/marks/${id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  if (!res.ok) throw new Error(await errorText(res, "Could not save"));
+}
 $("#lists-table").addEventListener("change", async (e) => {
   const t = e.target;
-  if (t.classList.contains("note")) await api(`/api/marks/${t.dataset.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ note: t.value }) });
-  else if (t.type === "checkbox") { await api(`/api/marks/${t.dataset.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ done: t.checked }) }); showLists(); }
+  try {
+    if (t.classList.contains("note")) {
+      await patchMark(t.dataset.id, { note: t.value });
+      const m = marks.find((x) => x.id === Number(t.dataset.id));
+      if (m) m.note = t.value;
+      setListsMsg("Note saved.");
+    } else if (t.type === "checkbox") {
+      await patchMark(t.dataset.id, { done: t.checked });
+      await loadMarks();
+      const m = marks.find((x) => x.id === Number(t.dataset.id));
+      const when = t.closest("label")?.querySelector(".when");
+      if (when) when.textContent = m?.done_UTC ? localTime(m.done_UTC) : "";
+      setListsMsg(t.checked ? "Marked as done." : "Marked as not done.");
+    }
+  } catch (err) {
+    if (err instanceof LoginRequired) return;
+    if (t.type === "checkbox") t.checked = !t.checked;
+    setListsMsg(failText(err, "Saving"), true);
+  }
 });
 $("#lists-table").addEventListener("click", async (e) => {
   const b = e.target.closest(".rm");
@@ -850,28 +1289,55 @@ $("#lists-table").addEventListener("click", async (e) => {
   if (!b.classList.contains("btn-danger")) {
     b.classList.add("btn-danger");
     b.textContent = "Confirm";
-    setTimeout(() => { b.classList.remove("btn-danger"); b.textContent = "Remove"; }, 5000);
+    announce("Press Confirm within 5 seconds to remove this entry.");
+    setTimeout(() => { if (b.isConnected) { b.classList.remove("btn-danger"); b.textContent = "Remove"; } }, 5000);
     return;
   }
-  await api(`/api/marks/${b.dataset.id}`, { method: "DELETE" });
-  showLists();
+  b.disabled = true;
+  try {
+    const res = await api(`/api/marks/${b.dataset.id}`, { method: "DELETE" });
+    if (!res.ok) throw new Error(await errorText(res, "Could not remove the entry"));
+  } catch (err) {
+    if (err instanceof LoginRequired) return;
+    b.disabled = false;
+    setListsMsg(failText(err, "Removing"), true);
+    return;
+  }
+  // Remove the row in place and move focus to the next entry's Remove button (or the list's tab).
+  const tr = b.closest("tr");
+  const next = tr.nextElementSibling ?? tr.previousElementSibling;
+  marks = marks.filter((m) => m.id !== Number(b.dataset.id));
+  tr.remove();
+  updateListCounts();
+  const tb = $("#lists-table").tBodies[0];
+  if (!tb.rows.length) tb.innerHTML = EMPTY_LIST;
+  (next?.querySelector(".rm") ?? $(`#ltab-${listTab}`)).focus();
+  setListsMsg("Entry removed.");
 });
 
-function route() {
+// ---------------------------------------------------------------- routing
+function route(e) {
+  const fromNav = !!e; // a hashchange (not the first load or a login)
   const m = location.hash.match(/^#report\/(\d+)(?:\/mark\/(\d+))?$/);
-  document.body.classList.toggle("report-open", !!m || location.hash === "#lists");
-  if (m) showReport(Number(m[1]), true, m[2] ? Number(m[2]) : null).catch(() => {});
-  else if (location.hash === "#lists") showLists().catch(() => {});
+  const lists = location.hash === "#lists";
+  document.body.classList.toggle("report-open", !!m || lists);
+  searchCtrl?.abort();
+  if (!m) { reportCtrl?.abort(); reportCtrl = null; unmountHostMap(); }
+  if (m || lists) { stopPolling(); listNotice = ""; }
+  if (m) showReport(Number(m[1]), m[2] ? Number(m[2]) : null, fromNav).catch((err) => { if (!quiet(err)) console.error(err); });
+  else if (lists) showLists(fromNav).catch((err) => { if (!quiet(err)) console.error(err); });
   else {
     $("#lists-view").hidden = true;
     $("#report-view").hidden = true;
-    loadList().catch(() => {});
+    if (loggedIn) showView("list-view");
+    showListMessage();
+    if (fromNav) { window.scrollTo(0, 0); focusHeading($("#reports-h")); }
+    refreshList();
     loadStatus();
   }
 }
-$("#back").onclick = () => { location.hash = ""; };
-$("#rerun").onclick = () => currentReport && rerun(currentReport.id, $("#rerun"));
-$("#home").onclick = (e) => { e.preventDefault(); location.hash = ""; };
+$("#back").addEventListener("click", () => { location.hash = ""; });
+$("#rerun").addEventListener("click", () => currentReport && rerun(currentReport.id, $("#rerun")));
+$("#home").addEventListener("click", (e) => { e.preventDefault(); location.hash = ""; });
 window.addEventListener("hashchange", route);
 route();
-setInterval(loadStatus, 60000);

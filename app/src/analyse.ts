@@ -3,11 +3,11 @@
 // The per-upload pipeline: extract → name hosts → explain flows → threat checks → report.
 
 import path from "node:path";
-import { abuseIpDb, ABUSE_KEY, geolocate, mapLimit, rdap, reverseDns, virusTotal, VT_KEY, VT_MAX, type AbuseResult, type Geo, type Rdap, type VtResult } from "./enrich.js";
+import { abuseIpDb, ABUSE_KEY, GEO_LOOKUP, geolocate, mapLimit, rdap, reverseDns, virusTotal, VT_KEY, VT_MAX, type AbuseResult, type Geo, type Rdap, type VtResult } from "./enrich.js";
 import { extract, type Extract, type Flow } from "./extract.js";
-import { addrFilter, flowFilter, fq, heuristics, minOf, pairFilter, push, upTo, type Finding } from "./heuristics.js";
+import { addrFilter, fq, heuristics, minOf, pairFilter, push, upTo, type Finding } from "./heuristics.js";
 import { blocklistStatus, entryDetails, matchDomain, matchIp, matchUrl, sourceLabel } from "./blocklists.js";
-import { ipScope, isExternal, type Scope } from "./net.js";
+import { ipScope, type Scope } from "./net.js";
 import { domainOwner, domainPurpose, serviceFor } from "./services.js";
 import { formatInZone } from "./time.js";
 import { suricataScan, type SuricataResult } from "./suricata.js";
@@ -92,6 +92,7 @@ function decideRoles(ex: Extract, hosts: Map<string, Host>): string | undefined 
     else if (h.scope === "private" && (servesDns.has(h.ip) || /\.1$/.test(h.ip))) h.role = servesDns.has(h.ip) ? "router / gateway (answers DNS)" : "probably the router / gateway";
     else if (h.scope === "private" || h.scope === "link-local") h.role = "device on your local network";
     else if (h.scope === "unspecified") h.role = "no address yet (DHCP / startup)";
+    else if (h.scope === "reserved") h.role = "reserved / documentation address (not routable on the internet)";
     else h.role = "internet service";
   }
   return me;
@@ -151,6 +152,18 @@ export async function analyse(file: string, workDir: string, progress: Progress)
     touch(f.server);
   }
   const me = decideRoles(ex, hosts);
+  if (ex.warning) notes.push(ex.warning);
+
+  /** Conversations by host (either end), and by unordered host pair, built once. */
+  const flowsOf = new Map<string, Flow[]>();
+  const flowsOfPair = new Map<string, Flow[]>();
+  const pairOf = (x: string, y: string) => (x < y ? `${x}|${y}` : `${y}|${x}`);
+  for (const f of ex.flows.values()) {
+    push(flowsOf, f.client, f);
+    if (f.server !== f.client) push(flowsOf, f.server, f);
+    push(flowsOfPair, pairOf(f.client, f.server), f);
+  }
+  const hostFlows = (ip: string) => flowsOf.get(ip) ?? [];
 
   // ---- contacted without DNS
   const firstContact = new Map<string, number>();
@@ -181,7 +194,8 @@ export async function analyse(file: string, workDir: string, progress: Progress)
   });
 
   const noDns = external.filter((h) => h.noDns);
-  if (noDns.length) {
+  if (noDns.length && !GEO_LOOKUP) notes.push("IP geolocation was turned off (GEO_LOOKUP=off): addresses used without a DNS lookup were not sent to ip-api.com and have no location.");
+  if (noDns.length && GEO_LOOKUP) {
     await progress.step(4, "Geolocating addresses used without a DNS lookup", noDns.length);
     const geo = await geolocate(noDns.map((h) => h.ip), (done) => progress.tick(done));
     for (const h of noDns) h.geo = geo.get(h.ip);
@@ -205,7 +219,7 @@ export async function analyse(file: string, workDir: string, progress: Progress)
   for (const h of external) {
     h.blocklists = await matchIp(h.ip);
     if (h.blocklists.length) {
-      const fl = [...ex.flows.values()].filter((f) => f.server === h.ip || f.client === h.ip);
+      const fl = hostFlows(h.ip);
       findings.push({
         severity: "high",
         source: "blocklist",
@@ -271,7 +285,7 @@ export async function analyse(file: string, workDir: string, progress: Progress)
       evidence: `frames ${reqs.slice(0, 8).map((r) => r.frame).join(", ")}`,
       time: minOf(reqs.map((r) => r.time)),
       hosts: [...clients, reqs[0].server],
-      flows: [...ex.flows.values()].filter((f) => f.server === reqs[0].server && clients.includes(f.client) && f.proto === "tcp"),
+      flows: hostFlows(reqs[0].server).filter((f) => f.server === reqs[0].server && clients.includes(f.client) && f.proto === "tcp"),
       facts: [
         ...(await entryDetails("url", url)).map((e) => `List entry: ${e}`),
         `Client software: ${upTo([...new Set(reqs.map((r) => r.userAgent).filter(Boolean))], 3) || "no User-Agent sent"}`,
@@ -284,6 +298,18 @@ export async function analyse(file: string, workDir: string, progress: Progress)
   await progress.step(6, "Running Suricata IDS (Emerging Threats rules)");
   const suricata = await suricataScan(file, path.join(workDir, "suricata"));
   if (suricata.error) notes.push(`Suricata: ${suricata.error.split("\n")[0].slice(0, 300)}`);
+  /** Conversations an alert belongs to: same host pair (either direction) and one of its ports. Looked up by pair,
+   *  and at most MAX_ALERTS_MATCHED alerts per rule, so a noisy rule cannot make this quadratic. */
+  const MAX_ALERTS_MATCHED = 500;
+  const alertFlows = (list: typeof suricata.alerts): Flow[] => {
+    const out = new Set<Flow>();
+    for (const x of list.slice(0, MAX_ALERTS_MATCHED)) {
+      if (!x.src_ip || !x.dest_ip) continue;
+      for (const f of flowsOfPair.get(pairOf(x.src_ip, x.dest_ip)) ?? [])
+        if (!x.dest_port || !x.src_port || f.port === x.dest_port || f.port === x.src_port) out.add(f);
+    }
+    return [...out];
+  };
   const bySig = new Map<number, typeof suricata.alerts>();
   for (const a of suricata.alerts) push(bySig, a.signature_id, a);
   for (const list of bySig.values()) {
@@ -298,9 +324,7 @@ export async function analyse(file: string, workDir: string, progress: Progress)
       evidence: list.slice(0, 3).map((x) => (Number.isNaN(Date.parse(x.timestamp)) ? x.timestamp : formatInZone(new Date(x.timestamp)))).join(", "),
       time: Date.parse(a.timestamp) / 1000 || undefined,
       hosts: [a.src_ip, a.dest_ip].filter(Boolean),
-      flows: [...ex.flows.values()].filter((f) =>
-        list.some((x) => ((f.client === x.src_ip && f.server === x.dest_ip) || (f.client === x.dest_ip && f.server === x.src_ip)) && (!x.dest_port || !x.src_port || f.port === x.dest_port || f.port === x.src_port)),
-      ),
+      flows: alertFlows(list),
       facts: [
         `Rule category: ${a.category || "uncategorised"}; Suricata priority ${a.severity} (1 is the most serious)`,
         `Protocol: ${a.proto}${a.app_proto && a.app_proto !== "failed" ? ` / ${a.app_proto}` : ""}`,
@@ -335,7 +359,7 @@ export async function analyse(file: string, workDir: string, progress: Progress)
           evidence: `https://www.abuseipdb.com/check/${h.ip}`,
           time: firstContact.get(h.ip),
           hosts: [h.ip],
-          flows: [...ex.flows.values()].filter((f) => f.server === h.ip || f.client === h.ip),
+          flows: hostFlows(h.ip),
           facts: [
             `Last reported: ${h.abuse.lastReported ? h.abuse.lastReported.replace("T", " ").replace(/\+00:00$|Z$/, "").slice(0, 19) + " UTC" : "unknown"}`,
             ...(h.abuse.domain ? [`Domain on record: ${h.abuse.domain}`] : []),
@@ -367,7 +391,7 @@ export async function analyse(file: string, workDir: string, progress: Progress)
           evidence: `https://www.virustotal.com/gui/${it.kind === "ip" ? "ip-address" : "domain"}/${it.value}`,
           time: it.kind === "ip" ? firstContact.get(it.value) : undefined,
           hosts: it.kind === "ip" ? [it.value] : [],
-          flows: [...ex.flows.values()].filter((f) => (it.kind === "ip" ? f.server === it.value || f.client === it.value : f.names.has(it.value))),
+          flows: it.kind === "ip" ? hostFlows(it.value) : [...ex.flows.values()].filter((f) => f.names.has(it.value)),
           facts: [`Verdicts: ${r.malicious} malicious, ${r.suspicious} suspicious, ${r.harmless} harmless, ${r.undetected} undetected${r.reputation !== undefined ? `; community reputation ${r.reputation}` : ""}`],
           filter: it.kind === "ip" ? addrFilter(it.value) : `dns.qry.name==${fq(it.value)} or tls.handshake.extensions_server_name==${fq(it.value)}`,
           benign: "One or two vendor flags on a big cloud or CDN address are usually false positives. Three or more, or a malware-specific verdict, deserve a closer look.",

@@ -4,7 +4,9 @@
 
 import net from "node:net";
 
-export type Scope = "loopback" | "private" | "link-local" | "multicast" | "broadcast" | "public" | "unspecified";
+/** "reserved": special-purpose space that is never a real internet host (documentation, benchmarking, 0/8, 240/4).
+ *  It is not looked up online and not matched against blocklists. */
+export type Scope = "loopback" | "private" | "link-local" | "multicast" | "broadcast" | "reserved" | "public" | "unspecified";
 
 export function ipv4ToInt(ip: string): number {
   const p = ip.split(".").map(Number);
@@ -13,9 +15,10 @@ export function ipv4ToInt(ip: string): number {
 
 export function ipScope(ip: string): Scope {
   if (net.isIPv4(ip)) {
-    const [a, b, , d] = ip.split(".").map(Number);
+    const [a, b, c, d] = ip.split(".").map(Number);
     if (ip === "0.0.0.0") return "unspecified";
     if (ip === "255.255.255.255") return "broadcast";
+    if (a === 0) return "reserved"; // 0.0.0.0/8 "this network"
     if (a === 127) return "loopback";
     if (a === 10 || (a === 172 && b >= 16 && b <= 31) || (a === 192 && b === 168) || (a === 100 && b >= 64 && b <= 127)) {
       // A .255 address inside a private /24 is almost always a subnet broadcast.
@@ -24,6 +27,11 @@ export function ipScope(ip: string): Scope {
     }
     if (a === 169 && b === 254) return "link-local";
     if (a >= 224 && a <= 239) return "multicast";
+    if (a >= 240) return "reserved"; // 240.0.0.0/4 future use
+    if (a === 192 && b === 0 && (c === 0 || c === 2)) return "reserved"; // IETF protocol assignments, TEST-NET-1
+    if (a === 198 && (b === 18 || b === 19)) return "reserved"; // 198.18.0.0/15 benchmarking (also used by fake-IP proxies)
+    if (a === 198 && b === 51 && c === 100) return "reserved"; // TEST-NET-2
+    if (a === 203 && b === 0 && c === 113) return "reserved"; // TEST-NET-3
     return "public";
   }
   const l = ip.toLowerCase();
@@ -33,7 +41,24 @@ export function ipScope(ip: string): Scope {
   if (l.startsWith("ff")) return "multicast";
   if (l.startsWith("fc") || l.startsWith("fd")) return "private";
   if (l.startsWith("::ffff:")) return ipScope(l.slice(7));
+  const g = hextets(l);
+  // 2001:db8::/32 documentation, 100::/64 discard-only; compared numerically so every spelling matches.
+  if (g && ((g[0] === 0x2001 && g[1] === 0xdb8) || (g[0] === 0x100 && g[1] === 0 && g[2] === 0 && g[3] === 0))) return "reserved";
   return "public";
+}
+
+/** The eight 16-bit groups of an IPv6 address (zone id dropped), or null if it cannot be read. */
+function hextets(ip: string): number[] | null {
+  const parts = ip.split("%")[0].split("::");
+  if (parts.length > 2) return null;
+  const head = parts[0] ? parts[0].split(":") : [];
+  const tail = parts.length === 2 && parts[1] ? parts[1].split(":") : [];
+  const fill = parts.length === 2 ? 8 - head.length - tail.length : 0;
+  if (fill < 0) return null;
+  const all = [...head, ...Array<string>(fill).fill("0"), ...tail];
+  if (all.length !== 8) return null; // includes an embedded IPv4 tail; not needed for these ranges
+  const nums = all.map((h) => (/^[0-9a-f]{1,4}$/.test(h) ? parseInt(h, 16) : NaN));
+  return nums.some(Number.isNaN) ? null : nums;
 }
 
 export const isExternal = (ip: string) => ipScope(ip) === "public";

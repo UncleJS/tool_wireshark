@@ -45,7 +45,13 @@ const FIELDS = [
   "smtp.req.command",
   "telnet.data",
   "nbns.name",
+  "nbns.addr",
   "dhcp.option.hostname",
+  "dhcp.option.dhcp",
+  "dhcp.hw.mac_addr",
+  "dhcp.ip.client",
+  "dhcp.ip.your",
+  "dhcp.option.requested_ip_address",
   "arp.src.proto_ipv4",
   "arp.src.hw_mac",
   "icmp.type",
@@ -53,6 +59,8 @@ const FIELDS = [
 
 type Field = (typeof FIELDS)[number];
 const AGG = "\u001f";
+/** Kill tshark when one capture takes longer than this, so a stuck read cannot block the queue for ever. */
+export const ANALYSE_TIMEOUT_MIN = Math.max(1, Number(process.env.ANALYSE_TIMEOUT_MIN || 120) || 120);
 
 export interface Flow {
   key: string;
@@ -167,6 +175,8 @@ export interface Extract {
   protocols: Map<string, number>;
   ipBytes: Map<string, number>;
   icmpUnreachable: number;
+  /** Set when tshark stopped with an error after reading part of the file: the report covers only that part. */
+  warning?: string;
 }
 
 const first = (v: string) => (v.includes(AGG) ? v.split(AGG)[0] : v);
@@ -193,6 +203,12 @@ export async function extract(file: string, onProgress?: (packets: number) => vo
   });
   closed.catch(() => {});
   child.stderr.on("data", (d) => (stderr += d.toString()).length > 20000 && (stderr = stderr.slice(-20000)));
+  let timedOut = false;
+  const watchdog = setTimeout(() => {
+    timedOut = true;
+    child.kill("SIGKILL");
+  }, ANALYSE_TIMEOUT_MIN * 60 * 1000);
+  watchdog.unref();
 
   const ex: Extract = {
     packetCount: 0,
@@ -213,6 +229,10 @@ export async function extract(file: string, onProgress?: (packets: number) => vo
   const pendingDns = new Map<string, DnsQuery>();
   /** HTTP credentials waiting for the server's reply, by "client:port>server:port". */
   const pendingCreds = new Map<string, Credential[]>();
+  /** Telnet client→server pairs already reported (one credential entry per pair). */
+  const telnetSeen = new Set<string>();
+  /** DHCP hostnames by client MAC, named on the address the server hands out (the request comes from 0.0.0.0). */
+  const dhcpNames = new Map<string, string>();
   const rl = readline.createInterface({ input: child.stdout, crlfDelay: Infinity });
 
   for await (const line of rl) {
@@ -369,8 +389,30 @@ export async function extract(file: string, onProgress?: (packets: number) => vo
       });
     }
     if (r["http.server"] && !r["http.request.method"]) flow.protocols.add(`server: ${first(r["http.server"]).slice(0, 60)}`);
-    if (r["nbns.name"]) addName(ex, src, first(r["nbns.name"]).replace(/<..>$/, "").trim(), "NetBIOS");
-    if (r["dhcp.option.hostname"]) addName(ex, src, first(r["dhcp.option.hostname"]), "DHCP hostname");
+    // NetBIOS: only answers and registrations say which address has the name; a query comes from whoever asks.
+    if (r["nbns.name"] && r["nbns.addr"]) {
+      const nb = first(r["nbns.name"]).replace(/<..>$/, "").trim();
+      for (const ip of all(r["nbns.addr"])) addName(ex, ip, nb, "NetBIOS");
+    }
+    // DHCP: the client asks with its hostname, usually from 0.0.0.0; the name belongs to the address it already has
+    // (ciaddr), the one it asks for, or the one the server gives it (yiaddr in the ACK).
+    const dhcpMac = first(r["dhcp.hw.mac_addr"]).toLowerCase();
+    const dhcpType = first(r["dhcp.option.dhcp"]);
+    const realIp = (v: string) => (v && v !== "0.0.0.0" ? v : "");
+    const hostname = first(r["dhcp.option.hostname"]);
+    if (hostname && ["1", "3", "8"].includes(dhcpType)) {
+      // Discover, Request, Inform: sent by the client.
+      if (dhcpMac) dhcpNames.set(dhcpMac, hostname);
+      // Not the requested address: the server may refuse it (NAK) while another host holds it. The ACK below names it.
+      const ip = realIp(first(r["dhcp.ip.client"])) || realIp(src);
+      if (ip) addName(ex, ip, hostname, "DHCP hostname");
+    }
+    const yiaddr = realIp(first(r["dhcp.ip.your"]));
+    if (yiaddr && dhcpType === "5") {
+      // ACK from the server: the address now belongs to the client that asked.
+      const hn = hostname || dhcpNames.get(dhcpMac);
+      if (hn) addName(ex, yiaddr, hn, "DHCP hostname");
+    }
 
     // ---- DNS / mDNS
     if (r["dns.qry.name"]) {
@@ -424,12 +466,16 @@ export async function extract(file: string, onProgress?: (packets: number) => vo
       };
       ex.credentials.push(c);
       const k = `${src}:${sport}>${dst}:${dport}`;
-      pendingCreds.set(k, [...(pendingCreds.get(k) ?? []), c]);
+      const waiting = pendingCreds.get(k);
+      if (waiting) waiting.push(c);
+      else pendingCreds.set(k, [c]);
     }
     const respCode = first(r["http.response.code"]);
     if (respCode) {
-      const waiting = pendingCreds.get(`${dst}:${dport}>${src}:${sport}`);
+      const rk = `${dst}:${dport}>${src}:${sport}`;
+      const waiting = pendingCreds.get(rk);
       const c = waiting?.shift();
+      if (waiting && !waiting.length) pendingCreds.delete(rk);
       if (c?.http) {
         c.http.status = Number(respCode);
         c.http.server = first(r["http.server"]).slice(0, 100) || undefined;
@@ -443,13 +489,21 @@ export async function extract(file: string, onProgress?: (packets: number) => vo
     if (/\bLOGIN\b/i.test(first(r["imap.request"]))) ex.credentials.push({ frame, time, client: src, server: dst, sport, dport, protocol: "IMAP", detail: "IMAP LOGIN sent in clear text" });
     if (/^AUTH$/i.test(first(r["smtp.req.command"])) && dport !== 465) ex.credentials.push({ frame, time, client: src, server: dst, sport, dport, protocol: "SMTP", detail: "SMTP AUTH (check whether STARTTLS was used first)" });
     if (r["telnet.data"]) {
-      const already = ex.credentials.some((c) => c.protocol === "Telnet" && c.client === src && c.server === dst);
-      if (!already) ex.credentials.push({ frame, time, client: src, server: dst, sport, dport, protocol: "Telnet", detail: "Telnet session: everything typed, including passwords, is readable" });
+      const tk = `${src}|${dst}`;
+      if (!telnetSeen.has(tk)) {
+        telnetSeen.add(tk);
+        ex.credentials.push({ frame, time, client: src, server: dst, sport, dport, protocol: "Telnet", detail: "Telnet session: everything typed, including passwords, is readable" });
+      }
     }
   }
 
-  const code = await closed;
+  const code = await closed.finally(() => clearTimeout(watchdog));
+  if (timedOut) throw new Error(`tshark took longer than ${ANALYSE_TIMEOUT_MIN} minutes (ANALYSE_TIMEOUT_MIN) and was stopped after ${ex.packetCount} packets.`);
   if (code !== 0 && ex.packetCount === 0) throw new Error(`tshark could not read the file: ${stderr.trim().slice(0, 500) || `exit ${code}`}`);
   if (ex.packetCount === 0) throw new Error("The capture contains no packets.");
+  if (code !== 0) {
+    const why = stderr.trim().split("\n").filter(Boolean).pop()?.slice(0, 300) ?? `exit ${code}`;
+    ex.warning = `tshark stopped with an error after ${ex.packetCount} packets (${why}). The file is probably cut off or damaged; this report covers only the packets read before that point.`;
+  }
   return ex;
 }

@@ -3,6 +3,7 @@
 // Public threat blocklists: fetched into MariaDB, refreshed daily, matched against IPs and domains.
 
 import crypto from "node:crypto";
+import { promisify } from "node:util";
 import zlib from "node:zlib";
 import { pool } from "./db.js";
 import { RangeSet, cidrRange, isExternal } from "./net.js";
@@ -100,8 +101,13 @@ function csvFields(line: string): string[] {
   return out;
 }
 
-/** The first file in a zip archive (stored or deflated), enough for the abuse.ch exports. */
-function unzipFirst(buf: Buffer): Buffer {
+/** Largest blocklist download, and largest unzipped file, in MiB. Guards memory against a broken or hostile feed. */
+const MAX_LIST_BYTES = Math.max(1, Number(process.env.BLOCKLIST_MAX_MB || 512) || 512) * 1024 * 1024;
+const inflateRaw = promisify(zlib.inflateRaw);
+
+/** The first file in a zip archive (stored or deflated), enough for the abuse.ch exports. Inflates without
+ *  blocking the event loop, and refuses output larger than MAX_LIST_BYTES. */
+async function unzipFirst(buf: Buffer): Promise<Buffer> {
   const eocd = buf.lastIndexOf(Buffer.from([0x50, 0x4b, 0x05, 0x06]));
   if (eocd < 0) throw new Error("not a zip file");
   const cd = buf.readUInt32LE(eocd + 16);
@@ -112,7 +118,15 @@ function unzipFirst(buf: Buffer): Buffer {
   const start = local + 30 + buf.readUInt16LE(local + 26) + buf.readUInt16LE(local + 28);
   const data = buf.subarray(start, start + size);
   if (method === 0) return data;
-  if (method === 8) return zlib.inflateRawSync(data);
+  if (method === 8) {
+    try {
+      return await inflateRaw(data, { maxOutputLength: MAX_LIST_BYTES });
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === "ERR_BUFFER_TOO_LARGE" || err instanceof RangeError)
+        throw new Error(`unzipped list is larger than ${MAX_LIST_BYTES / 1048576} MiB (BLOCKLIST_MAX_MB)`);
+      throw err;
+    }
+  }
   throw new Error(`zip method ${method} not supported`);
 }
 
@@ -206,15 +220,25 @@ async function download(url: string, keyError: (msg: string) => Error, needsKey:
     }
     if (got === 0) etag = res.headers.get("etag");
     const resumable = res.headers.get("accept-ranges") === "bytes" || res.status === 206;
+    const announced = Number(res.headers.get("content-length") || 0);
+    if (announced && got + announced > MAX_LIST_BYTES) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error(`download is larger than ${MAX_LIST_BYTES / 1048576} MiB (BLOCKLIST_MAX_MB)`);
+    }
     try {
       if (!res.body) throw new Error("empty response");
       for await (const c of res.body as unknown as AsyncIterable<Uint8Array>) {
         chunks.push(Buffer.from(c));
         got += c.length;
+        if (got > MAX_LIST_BYTES) {
+          const e = new Error(`download is larger than ${MAX_LIST_BYTES / 1048576} MiB (BLOCKLIST_MAX_MB)`);
+          (e as Error & { tooLarge?: boolean }).tooLarge = true;
+          throw e;
+        }
       }
       return Buffer.concat(chunks);
     } catch (err) {
-      if (!resumable || got === 0 || attempt >= MAX_RESUMES) throw err;
+      if ((err as { tooLarge?: boolean }).tooLarge || !resumable || got === 0 || attempt >= MAX_RESUMES) throw err;
       console.log(`download cut off after ${got} bytes, resuming (${attempt + 1}/${MAX_RESUMES})`);
     }
   }
@@ -226,7 +250,7 @@ async function refreshSource(s: Source): Promise<void> {
     if (s.needsKey && !ABUSECH_KEY) throw keyError("needs an abuse.ch Auth-Key (ABUSECH_AUTH_KEY)");
     const url = s.url.replace("{key}", encodeURIComponent(ABUSECH_KEY ?? ""));
     const body = await download(url, keyError, !!s.needsKey);
-    const entries = parse(s.parser, (s.zip ? unzipFirst(body) : body).toString("utf8"));
+    const entries = parse(s.parser, (s.zip ? await unzipFirst(body) : body).toString("utf8"));
     if (entries.length === 0) throw new Error("no entries parsed");
     const conn = await pool.getConnection();
     try {

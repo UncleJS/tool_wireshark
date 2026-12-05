@@ -34,18 +34,6 @@ const SCHEMA = [
     UNIQUE KEY (capture_id),
     FOREIGN KEY (capture_id) REFERENCES captures(id) ON DELETE CASCADE
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
-  `CREATE TABLE IF NOT EXISTS findings (
-    id INT AUTO_INCREMENT PRIMARY KEY,
-    capture_id INT NOT NULL,
-    severity ENUM('high','medium','low','info') NOT NULL,
-    source VARCHAR(40) NOT NULL,
-    title VARCHAR(255) NOT NULL,
-    detail TEXT NOT NULL,
-    evidence TEXT NULL,
-    created_UTC DATETIME NOT NULL,
-    KEY (capture_id),
-    FOREIGN KEY (capture_id) REFERENCES captures(id) ON DELETE CASCADE
-  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   `CREATE TABLE IF NOT EXISTS ip_info_cache (
     ip VARCHAR(45) NOT NULL,
     source VARCHAR(20) NOT NULL,
@@ -110,8 +98,43 @@ export const pool = mysql.createPool({
 });
 
 pool.on("connection", (conn) => {
-  conn.query("SET time_zone = '+00:00'");
+  // The promise pool hands out the callback-style connection here; without a callback a failure would be an
+  // unhandled "error" event and crash the process.
+  (conn as unknown as { query: (sql: string, cb: (err: Error | null) => void) => void }).query("SET time_zone = '+00:00'", (err) => {
+    if (err) console.log(`could not set the session time zone to UTC: ${err.message}`);
+  });
 });
+
+/** One row per host on the white/blacklist and one per report line on the to-do list. Rows that are none of these get NULL. */
+// RTRIM: MariaDB refuses a CHAR column used as is in a generated column (its value depends on PAD_CHAR_TO_FULL_LENGTH).
+const MARK_KEY_SQL = "CASE WHEN kind='todo' THEN CONCAT('t:', capture_id, ':', RTRIM(line_key)) WHEN host IS NOT NULL THEN CONCAT('h:', host) END";
+
+let markKeyOk = false;
+/** Whether marks has its unique key; when it does not, the marks API de-duplicates by hand. */
+export const markKeyReady = () => markKeyOk;
+
+/** Give marks a unique key. Databases from before it may hold duplicates (double clicks): merge them first, keeping
+ *  the oldest row, every distinct note, and a done time if any copy had one. Never stops the app from starting. */
+async function migrateMarkKeys(): Promise<void> {
+  try {
+    await pool.query(`ALTER TABLE marks ADD COLUMN IF NOT EXISTS mark_key VARCHAR(100) AS (${MARK_KEY_SQL}) PERSISTENT`);
+    const [dups] = await pool.query("SELECT mark_key FROM marks WHERE mark_key IS NOT NULL GROUP BY mark_key HAVING COUNT(*) > 1");
+    for (const { mark_key } of dups as { mark_key: string }[]) {
+      const [rows] = await pool.query("SELECT id, note, done_UTC FROM marks WHERE mark_key=? ORDER BY id", [mark_key]);
+      const list = rows as { id: number; note: string | null; done_UTC: Date | null }[];
+      const keep = list[0];
+      const notes = [...new Set(list.map((r) => r.note?.trim()).filter((n): n is string => !!n))].join("\n\n") || null;
+      const done = keep.done_UTC ?? list.find((r) => r.done_UTC)?.done_UTC ?? null;
+      await pool.query("UPDATE marks SET note=?, done_UTC=? WHERE id=?", [notes, done, keep.id]);
+      await pool.query("DELETE FROM marks WHERE mark_key=? AND id<>?", [mark_key, keep.id]);
+    }
+    if ((dups as unknown[]).length) console.log(`marks: merged ${(dups as unknown[]).length} set(s) of duplicate marks`);
+    await pool.query("CREATE UNIQUE INDEX IF NOT EXISTS uq_mark_key ON marks (mark_key)");
+    markKeyOk = true;
+  } catch (err) {
+    console.log(`marks: could not add the unique key (${(err as Error).message}); duplicates stay possible`);
+  }
+}
 
 export async function initDb(): Promise<void> {
   for (let attempt = 1; ; attempt++) {
@@ -125,10 +148,10 @@ export async function initDb(): Promise<void> {
       await pool.query("ALTER TABLE reports ADD COLUMN IF NOT EXISTS host_map_json LONGTEXT NULL AFTER markdown");
       // Databases created when notes were capped at 500 characters.
       await pool.query("ALTER TABLE marks MODIFY note MEDIUMTEXT NULL");
-      // Work interrupted by a restart is not resumed; mark it so the UI does not wait forever.
-      await pool.query(
-        "UPDATE captures SET status='failed', error='Interrupted by an app restart; upload again.' WHERE status IN ('queued','processing')",
-      );
+      // The findings table was written but never read; its content is in the report.
+      await pool.query("DROP TABLE IF EXISTS findings");
+      await migrateMarkKeys();
+      // Work interrupted by a restart is re-queued by the server (requeueInterrupted).
       return;
     } catch (err) {
       if (attempt >= 60) throw err;
@@ -147,6 +170,16 @@ export async function cacheGet<T>(table: "ip_info_cache" | "domain_info_cache", 
   );
   const r = (rows as { data: string }[])[0];
   return r ? (JSON.parse(r.data) as T) : undefined;
+}
+
+/** Remove cache rows older than the longest age any lookup accepts (30 days for RDAP and geolocation). */
+export async function pruneCaches(maxAgeDays = 31): Promise<number> {
+  let n = 0;
+  for (const table of ["ip_info_cache", "domain_info_cache"]) {
+    const [r] = await pool.query(`DELETE FROM ${table} WHERE checked_UTC < UTC_TIMESTAMP() - INTERVAL ? DAY`, [maxAgeDays]);
+    n += (r as { affectedRows: number }).affectedRows;
+  }
+  return n;
 }
 
 export async function cachePut(table: "ip_info_cache" | "domain_info_cache", key: string, source: string, data: unknown): Promise<void> {
