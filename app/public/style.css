@@ -84,7 +84,7 @@ body.report-open main { max-width: none; }
 .mark-pick .btn { font-size: .8rem; padding: .15rem .5rem; }
 .markdown tr.flash td { outline: 2px solid var(--accent); background: var(--panel-2); }
 #lists-table td.line { max-width: 40rem; }
-#lists-table input.note { width: 100%; min-width: 12rem; padding: .3rem .45rem; border: 1px solid var(--border); border-radius: 5px; background: var(--panel-2); color: var(--text); font: inherit; }
+#lists-table textarea.note { display: block; box-sizing: border-box; width: 100%; min-width: 16rem; min-height: 2.6rem; resize: vertical; overflow: hidden; line-height: 1.4; white-space: pre-wrap; padding: .3rem .45rem; border: 1px solid var(--border); border-radius: 5px; background: var(--panel-2); color: var(--text); font: inherit; }
 #lists-table .done { white-space: nowrap; }
 .mark-filter { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: 1rem 0 0; font-size: .9rem; }
 .mark-filter > span:first-child { font-weight: 600; }

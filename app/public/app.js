@@ -369,7 +369,7 @@ function decorateMarks(el) {
 
 /** Show each row's marks: pressed buttons and tags. */
 function refreshMarks(el = $("#report")) {
-  for (const tr of el.querySelectorAll("tr[data-section]")) {
+  for (const tr of el.querySelectorAll("tr[data-section]:not(.mark-copy)")) {
     const hosts = tr.dataset.hosts ? tr.dataset.hosts.split(" ") : [];
     const hm = hosts.map(hostMark).filter(Boolean);
     const todo = todoMark(tr.dataset.section, tr.dataset.text);
@@ -389,7 +389,61 @@ function refreshMarks(el = $("#report")) {
       ...(todo ? [`<span class="mtag todo">${todo.done_UTC ? "To-do done" : "To-do"}</span>`] : []),
     ].join("");
   }
+  renderMarkTabs(el);
   applyFilter(el);
+}
+
+// ---------------------------------------------------------------- Whitelist / Blacklist / To-do tabs in a report
+const MARK_TABS = [["whitelist", "Whitelist", "on the whitelist"], ["blacklist", "Blacklist", "on the blacklist"], ["todo", "To-do", "on the to-do list"]];
+
+/** Add the three tab sections (before the license footer) so buildTabs turns them into tabs. */
+function addMarkSections(el) {
+  const footer = [...el.children].reverse().find((n) => n.nodeName === "HR");
+  for (const [kind, title] of MARK_TABS) {
+    const h = document.createElement("h2");
+    h.id = `marked-${kind}`;
+    h.textContent = title;
+    const box = document.createElement("div");
+    box.className = "mark-list";
+    box.dataset.kind = kind;
+    footer ? footer.before(h, box) : el.append(h, box);
+  }
+}
+
+/** Fill each tab with copies of this report's rows that carry that mark, grouped by the section they come from.
+ *  The copies keep their Mark buttons; the filter never hides them. */
+function renderMarkTabs(el) {
+  for (const box of el.querySelectorAll(".mark-list")) {
+    const kind = box.dataset.kind;
+    // Keep an open address chooser open across the rebuild.
+    const open = new Set([...box.querySelectorAll("tr.mark-copy")].filter((tr) => !tr.querySelector(".mark-pick").hidden).map((tr) => `${tr.dataset.section}\n${tr.dataset.text}\n${tr.querySelector(".mark-pick").dataset.kind}`));
+    box.innerHTML = "";
+    const rows = [...el.querySelectorAll("tr[data-section]:not(.mark-copy)")].filter((tr) => (tr.dataset.marks || "").split(" ").includes(kind));
+    if (!rows.length) {
+      box.innerHTML = `<p><em>Nothing in this report is ${MARK_TABS.find(([k]) => k === kind)[2]}.</em></p>`;
+      continue;
+    }
+    for (const section of MARKABLE) {
+      const list = rows.filter((tr) => tr.dataset.section === section);
+      if (!list.length) continue;
+      const h = document.createElement("h3");
+      h.textContent = SECTION_NAME[section];
+      const table = document.createElement("table");
+      table.append(list[0].closest("table").tHead.cloneNode(true), document.createElement("tbody"));
+      for (const tr of list) {
+        const c = tr.cloneNode(true);
+        c.classList.add("mark-copy");
+        c.classList.remove("flash");
+        c.hidden = false;
+        const pick = c.querySelector(".mark-pick");
+        const key = `${c.dataset.section}\n${c.dataset.text}\n${pick.dataset.kind}`;
+        pick.hidden = !open.has(key);
+        if (!pick.hidden) renderPick(c);
+        table.tBodies[0].append(c);
+      }
+      box.append(h, table);
+    }
+  }
 }
 
 // ---------------------------------------------------------------- mark filter
@@ -420,7 +474,7 @@ function filterBar() {
 /** Hide marked rows per the filter, then update the filter buttons and the tab counts ("18 of 24"). */
 function applyFilter(el = $("#report")) {
   let off = 0;
-  for (const tr of el.querySelectorAll("tr[data-section]")) {
+  for (const tr of el.querySelectorAll("tr[data-section]:not(.mark-copy)")) {
     const marks = tr.dataset.marks ? tr.dataset.marks.split(" ") : [];
     tr.hidden = marks.some((k) => hidden.has(k));
     if (tr.hidden) off++;
@@ -517,8 +571,8 @@ async function onPickClick(pb) {
 async function focusMark(id, tabs) {
   const m = marks.find((x) => x.id === id);
   if (!m) return;
-  const tr = [...$("#report").querySelectorAll("tr[data-section]")].find((r) => r.dataset.section === m.section && (m.kind === "todo" ? r.dataset.text === m.line_text : r.dataset.hosts.split(" ").includes(m.host)))
-    ?? [...$("#report").querySelectorAll("tr[data-section]")].find((r) => m.host && r.dataset.hosts.split(" ").includes(m.host));
+  const tr = [...$("#report").querySelectorAll("tr[data-section]:not(.mark-copy)")].find((r) => r.dataset.section === m.section && (m.kind === "todo" ? r.dataset.text === m.line_text : r.dataset.hosts.split(" ").includes(m.host)))
+    ?? [...$("#report").querySelectorAll("tr[data-section]:not(.mark-copy)")].find((r) => m.host && r.dataset.hosts.split(" ").includes(m.host));
   if (!tr) return;
   tr.hidden = false; // a line opened from the Lists page shows even if the filter hides its kind
   await tabs?.show(tabs.panelOf(tr));
@@ -544,6 +598,7 @@ async function showReport(id, fetchIt = true, markId = null) {
   $("#rerun").disabled = false;
   const el = $("#report");
   el.innerHTML = marked.parse(currentReport.markdown);
+  addMarkSections(el);
   const tabs = buildTabs(el);
   el.querySelector(".tabs")?.before(filterBar());
   decorateMarks(el);
@@ -577,7 +632,7 @@ async function showLists() {
   const rows = marks.filter((m) => m.kind === listTab);
   const capture = (m) => `${escapeHtml(m.capture_name)}${m.report_exists ? "" : " <small>(capture deleted)</small>"}`;
   const open = (m) => (m.report_exists ? `<a class="btn" href="#report/${m.capture_id}/mark/${m.id}">Open line</a> ` : "");
-  const note = (m) => `<input class="note" type="text" maxlength="500" data-id="${m.id}" value="${escapeHtml(m.note ?? "")}" placeholder="Add a note">`;
+  const note = (m) => `<textarea class="note" rows="2" maxlength="65000" data-id="${m.id}" placeholder="Add a note">${escapeHtml(m.note ?? "")}</textarea>`;
   const remove = (m) => `<button type="button" class="btn rm" data-id="${m.id}">Remove</button>`;
   const head = listTab === "todo"
     ? "<tr><th>Done</th><th>Line</th><th>Section</th><th>Capture</th><th>Marked</th><th>Note</th><th></th></tr>"
@@ -586,7 +641,11 @@ async function showLists() {
     ? `<td><label class="done"><input type="checkbox" data-id="${m.id}" ${m.done_UTC ? "checked" : ""}> ${m.done_UTC ? localTime(m.done_UTC) : ""}</label></td>`
     : `<td><code>${escapeHtml(m.host)}</code></td>`}<td class="line">${escapeHtml(m.line_text)}</td><td>${escapeHtml(SECTION_NAME[m.section] ?? m.section)}</td><td>${capture(m)}</td><td>${localTime(m.created_UTC)}</td><td>${note(m)}</td><td class="actions">${open(m)}${remove(m)}</td></tr>`).join("");
   $("#lists-table").innerHTML = `<thead>${head}</thead><tbody>${body || `<tr><td colspan="7">Nothing on this list yet. Use the Mark column in a report's Threats, Things worth a look or Who's who tab.</td></tr>`}</tbody>`;
+  $("#lists-table").querySelectorAll("textarea.note").forEach(growNote);
 }
+/** Notes grow with their text (multi-line); the box can also be dragged taller. */
+function growNote(t) { t.style.height = "auto"; t.style.height = `${t.scrollHeight + 2}px`; }
+$("#lists-table").addEventListener("input", (e) => { if (e.target.matches("textarea.note")) growNote(e.target); });
 $("#lists-tabs").onclick = (e) => { const b = e.target.closest(".tab"); if (b) { listTab = b.dataset.kind; showLists(); } };
 $("#lists-table").addEventListener("change", async (e) => {
   const t = e.target;

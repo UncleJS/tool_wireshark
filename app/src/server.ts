@@ -400,6 +400,8 @@ app.post(
 
 // ---------------------------------------------------------------- marks (whitelist, blacklist, to-do)
 // Whitelist and blacklist mark a host (IP) across all captures, as a label only: they do not change the analysis.
+// Notes are multi-line and effectively unlimited (MEDIUMTEXT); this cap only guards against runaway input.
+const NOTE_MAX = 65000;
 // A to-do marks one line of one report. Marks are only ever removed by an explicit DELETE /api/marks/:id.
 
 const MARK_KINDS = new Set(["whitelist", "blacklist", "todo"]);
@@ -419,14 +421,14 @@ app.get(
 
 app.post(
   "/api/marks",
-  express.json({ limit: "32kb" }),
+  express.json({ limit: "512kb" }),
   wrap(async (req, res) => {
     const b = req.body ?? {};
     const kind = String(b.kind ?? "");
     const captureId = Number(b.capture_id);
     const section = String(b.section ?? "").slice(0, 80);
     const text = String(b.line_text ?? "").slice(0, 8000);
-    const note = b.note ? String(b.note).slice(0, 500) : null;
+    const note = b.note ? String(b.note).slice(0, NOTE_MAX) : null;
     if (!MARK_KINDS.has(kind) || !Number.isInteger(captureId) || !section || !text) return res.status(400).json({ error: "Bad mark." });
     const host = kind === "todo" ? null : String(b.host ?? "");
     if (host !== null && !net.isIP(host)) return res.status(400).json({ error: "Whitelist and blacklist need an IP address." });
@@ -457,12 +459,12 @@ app.post(
 
 app.patch(
   "/api/marks/:id",
-  express.json({ limit: "4kb" }),
+  express.json({ limit: "512kb" }),
   wrap(async (req, res) => {
     const id = Number(req.params.id);
     const b = req.body ?? {};
     if (!Number.isInteger(id)) return res.status(400).json({ error: "Bad id." });
-    if ("note" in b) await pool.query("UPDATE marks SET note=? WHERE id=?", [b.note ? String(b.note).slice(0, 500) : null, id]);
+    if ("note" in b) await pool.query("UPDATE marks SET note=? WHERE id=?", [b.note ? String(b.note).slice(0, NOTE_MAX) : null, id]);
     if ("done" in b) await pool.query(`UPDATE marks SET done_UTC=${b.done ? "UTC_TIMESTAMP()" : "NULL"} WHERE id=? AND kind='todo'`, [id]);
     res.json({ ok: true });
   }),

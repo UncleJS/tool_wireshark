@@ -88,7 +88,7 @@ const SCHEMA = [
     section VARCHAR(80) NOT NULL,
     line_text TEXT NOT NULL,
     line_key CHAR(64) NOT NULL,
-    note VARCHAR(500) NULL,
+    note MEDIUMTEXT NULL,
     done_UTC DATETIME NULL,
     created_UTC DATETIME NOT NULL,
     KEY (host),
@@ -120,6 +120,8 @@ export async function initDb(): Promise<void> {
       await pool.query("ALTER TABLE blocklist_entries MODIFY kind ENUM('ip','domain','url') NOT NULL");
       // Databases created before entry details (malware family, first seen) were kept.
       await pool.query("ALTER TABLE blocklist_entries ADD COLUMN IF NOT EXISTS info VARCHAR(255) NULL");
+      // Databases created when notes were capped at 500 characters.
+      await pool.query("ALTER TABLE marks MODIFY note MEDIUMTEXT NULL");
       // Work interrupted by a restart is not resumed; mark it so the UI does not wait forever.
       await pool.query(
         "UPDATE captures SET status='failed', error='Interrupted by an app restart; upload again.' WHERE status IN ('queued','processing')",
