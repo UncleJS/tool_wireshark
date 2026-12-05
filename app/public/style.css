@@ -86,3 +86,10 @@ body.report-open main { max-width: none; }
 #lists-table td.line { max-width: 40rem; }
 #lists-table input.note { width: 100%; min-width: 12rem; padding: .3rem .45rem; border: 1px solid var(--border); border-radius: 5px; background: var(--panel-2); color: var(--text); font: inherit; }
 #lists-table .done { white-space: nowrap; }
+.mark-filter { display: flex; flex-wrap: wrap; align-items: center; gap: .4rem; margin: 1rem 0 0; font-size: .9rem; }
+.mark-filter > span:first-child { font-weight: 600; }
+.mark-filter button { font: inherit; font-size: .85rem; padding: .3rem .7rem; border: 1px solid var(--border); border-radius: 6px; background: var(--panel-2); color: var(--text); cursor: pointer; }
+.mark-filter button:hover { border-color: var(--accent); }
+.mark-filter .mf[aria-pressed="true"], .mark-filter .mf[aria-pressed="true"]:hover { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.mark-filter .mf-note { color: var(--muted); margin-left: .3rem; }
+.markdown tr[hidden] { display: none; }

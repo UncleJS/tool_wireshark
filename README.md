@@ -26,6 +26,7 @@ Upload a Wireshark capture (`.pcap` / `.pcapng`) in your browser and get a plain
   - [Remove a key](#remove-a-key)
   - [How the abuse.ch lists are matched](#how-the-abusech-lists-are-matched)
 - [Deleting captures](#deleting-captures)
+- [Whitelist, blacklist and to-do](#whitelist-blacklist-and-to-do)
 - [Lifecycle scripts](#lifecycle-scripts)
 - [Settings](#settings)
 - [Data and privacy](#data-and-privacy)
@@ -220,6 +221,33 @@ When the abuse.ch key is removed or rejected, the URLhaus and ThreatFox entries 
 
 - Each capture in the list has a **Delete** button; click it, then click **Confirm** within 5 seconds. It removes the capture file, its report and its findings. A capture that is being analysed can't be deleted until it has finished.
 - Automatic deletion is off by default. Set `RETENTION_DAYS` (see [Settings](#settings)) to remove finished captures older than that many days; the check runs at start-up and every hour.
+- Deleting a capture never deletes its whitelist, blacklist or to-do marks (see [Whitelist, blacklist and to-do](#whitelist-blacklist-and-to-do)).
+
+[↑ Back to TOC](#table-of-contents)
+
+## Whitelist, blacklist and to-do
+
+In a report, every row in **Threats and red flags**, **Things worth a look** and **Who's who** has a **Mark** column with three buttons:
+
+| Button | Marks | Effect |
+|---|---|---|
+| **✓ White** | The IP address on that line, in every capture | Adds a "Whitelisted" tag to every row with that address, in every report. |
+| **⛔ Black** | The IP address on that line, in every capture | Adds a "Blacklisted" tag to every row with that address, in every report. |
+| **☐ To-do** | That one line of that one report | Adds the line to the to-do list. |
+
+- Whitelist and blacklist are labels only: they don't change severities or findings.
+- If a line has more than one IP address, the button asks which one to mark. Lines without an IP address can only get a to-do.
+- A host is on one list at a time: blacklisting a whitelisted host moves it to the blacklist, and the other way round.
+- To remove a mark, click its button again, then click **Remove?** within 5 seconds.
+- The marks show only in the web view; the downloaded `.md` doesn't include them.
+
+**☰ Lists** in the header opens the Lists page, with a Whitelist, Blacklist and To-do tab. Each entry shows the host or line, the section, the capture, when it was marked, and a note field that saves as you type. **Open line** jumps to the marked row in its report, and **Remove** (click, then **Confirm**) deletes the entry. To-dos have a **Done** checkbox that records when they were done.
+
+Marks are kept in their own database table with no link to the captures. Deleting a capture, by hand or by `RETENTION_DAYS`, keeps its marks; the Lists page then shows "(capture deleted)". Only **Remove** deletes a mark, and `scripts/uninstall.sh --purge` wipes them with the rest of the database.
+
+**Filter**: a bar above the report tabs has **Hide whitelisted**, **Hide blacklisted** and **Hide to-do** buttons, plus **Hide all** and **Show all**. All are off by default, so every row shows. Turn on any combination to hide rows in Threats and red flags, Things worth a look and Who's who that carry those marks; a row with two marks is hidden if either is. While rows are hidden, the tab counts read "18 of 24" and the bar says how many rows are hidden. The browser remembers the choice for every report. **Open line** from the Lists page always shows its line, even if the filter would hide it.
+
+A to-do finds its line by the line's text. If a re-run of the capture changes that text, the to-do stays on the list but **Open line** can no longer point at the row.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -282,7 +310,11 @@ Blocklists: abuse.ch Feodo Tracker, Spamhaus DROP and FireHOL level 1, plus abus
 | `GET /api/captures` | Captures with status, stage and finding counts. |
 | `GET /api/captures/:id/report` | Report as JSON (`markdown`, `file_name`, `original_name`). |
 | `GET /api/captures/:id/report.md` | Report as a Markdown download. |
-| `DELETE /api/captures/:id` | Deletes the capture, its report and findings (409 while it is being analysed). |
+| `DELETE /api/captures/:id` | Deletes the capture, its report and findings (409 while it is being analysed). Its marks are kept. |
+| `GET /api/marks` | All whitelist, blacklist and to-do marks, with `report_exists` for whether the marked report is still there. |
+| `POST /api/marks` | JSON `{ kind, host, capture_id, section, line_text, note }`; `kind` is `whitelist`, `blacklist` or `todo`. `host` (an IP address) is required for whitelist and blacklist and ignored for to-do. Returns `{ id }`. |
+| `PATCH /api/marks/:id` | JSON `{ note }` and/or `{ done }` (to-dos only). |
+| `DELETE /api/marks/:id` | Removes one mark. |
 
 All endpoints except health and login need the session cookie.
 

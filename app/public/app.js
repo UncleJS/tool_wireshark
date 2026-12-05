@@ -283,6 +283,7 @@ function buildTabs(el) {
     btn.setAttribute("role", "tab");
     btn.setAttribute("aria-controls", panel.id);
     btn.textContent = NO_COUNT.has(sec.id) ? sec.title : `${sec.title} (${rows})`;
+    btn.dataset.title = sec.title;
     panel.setAttribute("aria-labelledby", btn.id);
     bar.append(btn);
     panels.set(sec.id, panel);
@@ -381,10 +382,57 @@ function refreshMarks(el = $("#report")) {
       if (b.disabled) b.title = "No IP address on this line";
       if (!b.classList.contains("armed")) b.textContent = { whitelist: "✓ White", blacklist: "⛔ Black", todo: todo?.done_UTC ? "☑ To-do" : "☐ To-do" }[k];
     }
+    tr.dataset.marks = Object.keys(has).filter((k) => has[k]).join(" ");
     tr.querySelector(".mark-tags").innerHTML = [
       ...hm.map((m) => `<span class="mtag ${m.kind}">${m.kind === "whitelist" ? "Whitelisted" : "Blacklisted"}: ${escapeHtml(m.host)}</span>`),
       ...(todo ? [`<span class="mtag todo">${todo.done_UTC ? "To-do done" : "To-do"}</span>`] : []),
     ].join("");
+  }
+  applyFilter(el);
+}
+
+// ---------------------------------------------------------------- mark filter
+// Hides rows that carry a mark; all off (show everything) by default. Remembered in this browser for every report.
+const FILTER_KINDS = [["whitelist", "Hide whitelisted"], ["blacklist", "Hide blacklisted"], ["todo", "Hide to-do"]];
+let hidden = new Set();
+try { hidden = new Set(JSON.parse(localStorage.getItem("markFilter") || "[]").filter((k) => FILTER_KINDS.some(([f]) => f === k))); } catch {}
+
+/** The filter bar, placed above the tabs. */
+function filterBar() {
+  const bar = document.createElement("div");
+  bar.className = "mark-filter";
+  bar.innerHTML = `<span>Filter:</span>` + FILTER_KINDS.map(([k, label]) =>
+    `<button type="button" class="mf" data-kind="${k}" aria-pressed="${hidden.has(k)}">${label}</button>`).join("") +
+    `<button type="button" class="mf-all" title="Hide all three">Hide all</button><button type="button" class="mf-none" title="Show everything">Show all</button><span class="mf-note"></span>`;
+  bar.addEventListener("click", (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    if (b.classList.contains("mf")) hidden.has(b.dataset.kind) ? hidden.delete(b.dataset.kind) : hidden.add(b.dataset.kind);
+    else if (b.classList.contains("mf-all")) hidden = new Set(FILTER_KINDS.map(([k]) => k));
+    else if (b.classList.contains("mf-none")) hidden.clear();
+    try { localStorage.setItem("markFilter", JSON.stringify([...hidden])); } catch {}
+    applyFilter();
+  });
+  return bar;
+}
+
+/** Hide marked rows per the filter, then update the filter buttons and the tab counts ("18 of 24"). */
+function applyFilter(el = $("#report")) {
+  let off = 0;
+  for (const tr of el.querySelectorAll("tr[data-section]")) {
+    const marks = tr.dataset.marks ? tr.dataset.marks.split(" ") : [];
+    tr.hidden = marks.some((k) => hidden.has(k));
+    if (tr.hidden) off++;
+  }
+  for (const b of el.querySelectorAll(".mark-filter .mf")) b.setAttribute("aria-pressed", String(hidden.has(b.dataset.kind)));
+  const note = el.querySelector(".mark-filter .mf-note");
+  if (note) note.textContent = hidden.size ? `${off} row${off === 1 ? "" : "s"} hidden` : "Showing everything";
+  for (const tab of el.querySelectorAll(".tabs .tab")) {
+    const sec = tab.dataset.section;
+    if (NO_COUNT.has(sec)) continue;
+    const rows = [...el.querySelectorAll(`#panel-${CSS.escape(sec)} table tbody tr`)];
+    const shown = rows.filter((r) => !r.hidden).length;
+    tab.textContent = `${tab.dataset.title} (${shown === rows.length ? rows.length : `${shown} of ${rows.length}`})`;
   }
 }
 
@@ -446,6 +494,7 @@ async function focusMark(id, tabs) {
   const tr = [...$("#report").querySelectorAll("tr[data-section]")].find((r) => r.dataset.section === m.section && (m.kind === "todo" ? r.dataset.text === m.line_text : r.dataset.hosts.split(" ").includes(m.host)))
     ?? [...$("#report").querySelectorAll("tr[data-section]")].find((r) => m.host && r.dataset.hosts.split(" ").includes(m.host));
   if (!tr) return;
+  tr.hidden = false; // a line opened from the Lists page shows even if the filter hides its kind
   await tabs?.show(tabs.panelOf(tr));
   tr.scrollIntoView({ behavior: "smooth", block: "center" });
   tr.classList.add("flash");
@@ -470,6 +519,7 @@ async function showReport(id, fetchIt = true, markId = null) {
   const el = $("#report");
   el.innerHTML = marked.parse(currentReport.markdown);
   const tabs = buildTabs(el);
+  el.querySelector(".tabs")?.before(filterBar());
   decorateMarks(el);
   // In-report anchors must not change the route; a link into another tab opens that tab first.
   el.querySelectorAll('a[href^="#"]').forEach((a) => a.addEventListener("click", async (e) => {
