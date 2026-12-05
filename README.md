@@ -96,7 +96,8 @@ The first `install.sh` prints the web login password once. Then open `http://<th
 - One shared password, stored as the Podman secret `wireshark-app-password`. If `APP_PASSWORD` isn't given, `install.sh` generates a random one and prints it once.
 - Set your own, or change it: `APP_PASSWORD=... scripts/install.sh`, then `scripts/restart.sh`.
 - A login lasts until the browser is closed. Restarting the app also ends all logins.
-- After 10 wrong passwords from one address, logins from it are refused for 15 minutes.
+- After 10 wrong passwords from one address, or 50 from all addresses together, logins are refused for 15 minutes.
+- The login cookie is named `wireshark_session`, so it doesn't clash with other apps on the same host (browsers share cookies across ports).
 - Uploads, deletes and logins sent from other websites are refused (checked with the `Sec-Fetch-Site` and `Origin` headers), so a page you visit can't use your browser to push files to the app.
 
 [↑ Back to TOC](#table-of-contents)
@@ -110,7 +111,9 @@ VT_API_KEY=your-vt-key ABUSEIPDB_API_KEY=your-abuseipdb-key ABUSECH_AUTH_KEY=you
 scripts/restart.sh
 ```
 
-- The abuse.ch Auth-Key (free, from [auth.abuse.ch](https://auth.abuse.ch/)) enables the URLhaus (recent malware URLs) and ThreatFox (malware IPs and domains) blocklists.
+- The abuse.ch Auth-Key (free, from [auth.abuse.ch](https://auth.abuse.ch/)) enables the URLhaus (recent malware URLs) and ThreatFox (malware IPs, domains and URLs) blocklists.
+- Malware URLs are matched exactly against plain-HTTP requests in the capture, so a malware file hosted on a shared site (GitHub, Discord, Google Drive, …) doesn't flag the whole site. HTTPS hides the URL, so those requests can't be matched by URL.
+- If the key is removed or rejected, the lists' old entries are dropped, so they stop matching.
 - The keys are stored as Podman secrets (`wireshark-vt-key`, `wireshark-abuseipdb-key`, `wireshark-abusech-key`), never in files.
 
 [↑ Back to TOC](#table-of-contents)
@@ -151,6 +154,7 @@ Environment variables of the app container (set in [`quadlet/wireshark-app.conta
 | `VT_MAX_LOOKUPS` | `20` | VirusTotal lookups per capture (free tier: 4 per minute). |
 | `VT_SPACING_MS` | `15500` | Pause between VirusTotal lookups. |
 | `BLOCKLIST_REFRESH_HOURS` | `24` | How often the blocklists are downloaded again. |
+| `THREATFOX_MAX_AGE_DAYS` | `90` | ThreatFox entries last seen longer ago than this are not used. |
 | `RETENTION_DAYS` | `0` | Delete finished captures and their reports this many days after upload. `0` = never. |
 | `TZ` | host time zone | Time zone used for times in the report. |
 

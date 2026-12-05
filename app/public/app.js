@@ -108,10 +108,11 @@ async function loadList() {
     if (r.status === "queued") { st = `queued${r.queue_position ? ` (#${r.queue_position})` : ""}`; active = true; }
     if (r.status === "failed") st = `failed: ${r.error ?? ""}`;
     const tr = document.createElement("tr");
+    tr.dataset.id = r.id;
     tr.innerHTML = `<td>${r.id}</td><td>${escapeHtml(r.original_name)}<br><small>${size(r.size_bytes)}</small></td>
       <td>${localTime(r.uploaded_UTC)}</td><td>${r.packet_count ?? "—"}</td><td>${pills}</td>
       <td class="st-${r.status}">${escapeHtml(st)}</td>
-      <td class="actions">${r.status === "done" ? `<a class="btn btn-primary" href="#report/${r.id}">View</a> <a class="btn" href="/api/captures/${r.id}/report.md">.md</a> ` : ""}${r.status !== "processing" ? `<button class="btn del" type="button">Delete</button>` : ""}</td>`;
+      <td class="actions">${r.status === "done" ? `<a class="btn btn-primary" href="#report/${r.id}">View</a> <a class="btn" href="/api/captures/${r.id}/report.md">.md</a> ` : ""}${r.status !== "processing" ? (armed.has(r.id) ? `<button class="btn del btn-danger" type="button">Confirm</button>` : `<button class="btn del" type="button">Delete</button>`) : ""}</td>`;
     const del = tr.querySelector(".del");
     if (del) del.onclick = () => deleteRow(del, r.id);
     tb.appendChild(tr);
@@ -120,14 +121,21 @@ async function loadList() {
   if (active && location.hash === "") pollTimer = setTimeout(loadList, 2000);
 }
 
-/** First click arms the button ("Confirm"), the second within 5 s deletes. */
+/** First click arms the button ("Confirm"), the second within 5 s deletes. Armed ids survive list refreshes. */
+const armed = new Map();
 async function deleteRow(btn, id) {
-  if (!btn.classList.contains("btn-danger")) {
+  if (!armed.has(id)) {
     btn.classList.add("btn-danger");
     btn.textContent = "Confirm";
-    setTimeout(() => { btn.classList.remove("btn-danger"); btn.textContent = "Delete"; }, 5000);
+    armed.set(id, setTimeout(() => {
+      armed.delete(id);
+      const b = document.querySelector(`tr[data-id="${id}"] .del`);
+      if (b) { b.classList.remove("btn-danger"); b.textContent = "Delete"; }
+    }, 5000));
     return;
   }
+  clearTimeout(armed.get(id));
+  armed.delete(id);
   btn.disabled = true;
   const res = await api(`/api/captures/${id}`, { method: "DELETE" });
   if (!res.ok) {

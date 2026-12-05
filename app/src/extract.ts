@@ -105,6 +105,8 @@ export interface HttpRequest {
   host: string;
   method: string;
   uri: string;
+  /** The request URI up to 4096 characters, for exact URL blocklist matching. */
+  fullUri: string;
   userAgent: string;
 }
 
@@ -318,6 +320,7 @@ export async function extract(file: string, onProgress?: (packets: number) => vo
         host,
         method: first(r["http.request.method"]),
         uri: r["http.request.uri"].split(AGG)[0].slice(0, 300),
+        fullUri: r["http.request.uri"].split(AGG)[0].slice(0, 4096),
         userAgent: first(r["http.user_agent"]).slice(0, 200),
       });
     }

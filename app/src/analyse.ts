@@ -6,7 +6,7 @@ import path from "node:path";
 import { abuseIpDb, ABUSE_KEY, geolocate, mapLimit, rdap, reverseDns, virusTotal, VT_KEY, VT_MAX, type AbuseResult, type Geo, type Rdap, type VtResult } from "./enrich.js";
 import { extract, type Extract, type Flow } from "./extract.js";
 import { heuristics, minOf, push, type Finding } from "./heuristics.js";
-import { blocklistStatus, matchDomain, matchIp, sourceLabel } from "./blocklists.js";
+import { blocklistStatus, matchDomain, matchIp, matchUrl, sourceLabel } from "./blocklists.js";
 import { ipScope, isExternal, type Scope } from "./net.js";
 import { domainOwner, domainPurpose, serviceFor } from "./services.js";
 import { formatInZone } from "./time.js";
@@ -215,6 +215,29 @@ export async function analyse(file: string, workDir: string, progress: Progress)
         hosts: q ? [q.client] : [],
       });
     }
+  }
+
+  // Exact malware URLs (URLhaus / ThreatFox) in plain-HTTP requests; HTTPS URLs are not visible in a capture.
+  const urlHits = new Map<string, { lists: string[]; reqs: typeof ex.http }>();
+  for (const h of ex.http) {
+    const url = `http://${h.host}${h.fullUri.startsWith("/") ? "" : "/"}${h.fullUri}`;
+    const lists = await matchUrl(url);
+    if (!lists.length) continue;
+    const hit = urlHits.get(url) ?? { lists, reqs: [] };
+    hit.reqs.push(h);
+    urlHits.set(url, hit);
+  }
+  for (const [url, { lists, reqs }] of urlHits) {
+    const clients = [...new Set(reqs.map((r) => r.client))];
+    findings.push({
+      severity: "high",
+      source: "blocklist",
+      title: `Known malware URL requested: ${url.slice(0, 200)}`,
+      detail: `Listed by: ${lists.map(sourceLabel).join("; ")}. Requested ${reqs.length} time(s) by ${clients.map(label).join(", ")} (${reqs[0].method}).`,
+      evidence: `frames ${reqs.slice(0, 8).map((r) => r.frame).join(", ")}`,
+      time: minOf(reqs.map((r) => r.time)),
+      hosts: [...clients, reqs[0].server],
+    });
   }
 
   await progress("Running Suricata IDS (Emerging Threats rules)");

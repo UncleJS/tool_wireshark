@@ -131,6 +131,24 @@ async function deleteCapture(id: number): Promise<boolean> {
   return true;
 }
 
+/** Capture and report files that no database row refers to (left over from a crash). */
+async function sweepOrphans() {
+  const [rows] = await pool.query("SELECT c.stored_name, r.file_name FROM captures c LEFT JOIN reports r ON r.capture_id=c.id");
+  const keep = new Set<string>();
+  for (const r of rows as any[]) {
+    if (r.stored_name) keep.add(path.basename(r.stored_name));
+    if (r.file_name) keep.add(path.basename(r.file_name));
+  }
+  let n = 0;
+  for (const dir of [DIRS.captures, DIRS.reports])
+    for (const f of await fsp.readdir(dir))
+      if (!keep.has(f)) {
+        await fsp.rm(path.join(dir, f), { force: true, recursive: true });
+        n++;
+      }
+  if (n) log(`removed ${n} file(s) with no capture record`);
+}
+
 async function applyRetention() {
   if (!RETENTION_DAYS) return;
   const [rows] = await pool.query("SELECT id FROM captures WHERE uploaded_UTC < UTC_TIMESTAMP() - INTERVAL ? DAY AND status IN ('done','failed')", [RETENTION_DAYS]);
@@ -141,15 +159,19 @@ async function applyRetention() {
 // ---------------------------------------------------------------- login (one shared password, session cookie)
 
 const sessions = new Set<string>();
+/** Unique name: browsers share cookies between all ports of a host, so a generic "session" would clash with other apps. */
+const COOKIE = "wireshark_session";
 const sha = (s: string) => crypto.createHash("sha256").update(s).digest();
 const failures = new Map<string, { count: number; first: number }>();
-const FAIL_LIMIT = 10;
+const FAIL_LIMIT = 10; // per address
+const FAIL_LIMIT_ALL = 50; // all addresses together, in case every client appears as one address or many
 const FAIL_WINDOW_MS = 15 * 60 * 1000;
+let failAll = { count: 0, first: 0 };
 
 function sessionOf(req: Request): string | null {
   for (const part of (req.headers.cookie ?? "").split(";")) {
     const [k, v] = part.trim().split("=");
-    if (k === "session" && v && sessions.has(v)) return v;
+    if (k === COOKIE && v && sessions.has(v)) return v;
   }
   return null;
 }
@@ -187,14 +209,17 @@ app.get("/api/health", (_req, res) => {
 
 app.post("/api/login", express.json({ limit: "4kb" }), (req, res) => {
   const ip = req.socket.remoteAddress ?? "?";
-  const f = failures.get(ip);
-  if (f && Date.now() - f.first > FAIL_WINDOW_MS) failures.delete(ip);
-  if ((failures.get(ip)?.count ?? 0) >= FAIL_LIMIT) return res.status(429).json({ error: "Too many wrong passwords. Try again in 15 minutes." });
+  const now = Date.now();
+  for (const [k, v] of failures) if (now - v.first > FAIL_WINDOW_MS) failures.delete(k);
+  if (now - failAll.first > FAIL_WINDOW_MS) failAll = { count: 0, first: now };
+  if ((failures.get(ip)?.count ?? 0) >= FAIL_LIMIT || failAll.count >= FAIL_LIMIT_ALL)
+    return res.status(429).json({ error: "Too many wrong passwords. Try again in 15 minutes." });
   const given = typeof req.body?.password === "string" ? req.body.password : "";
   if (!crypto.timingSafeEqual(sha(given), sha(APP_PASSWORD))) {
     const cur = failures.get(ip) ?? { count: 0, first: Date.now() };
     cur.count++;
     failures.set(ip, cur);
+    failAll.count++;
     log(`login failed from ${ip}`);
     return res.status(401).json({ error: "Wrong password." });
   }
@@ -202,14 +227,14 @@ app.post("/api/login", express.json({ limit: "4kb" }), (req, res) => {
   const token = crypto.randomBytes(32).toString("hex");
   sessions.add(token);
   // No Max-Age/Expires: the cookie ends when the browser closes.
-  res.setHeader("Set-Cookie", `session=${token}; Path=/; HttpOnly; SameSite=Strict`);
+  res.setHeader("Set-Cookie", `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Strict`);
   res.json({ ok: true });
 });
 
 app.post("/api/logout", (req, res) => {
   const s = sessionOf(req);
   if (s) sessions.delete(s);
-  res.setHeader("Set-Cookie", "session=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0");
+  res.setHeader("Set-Cookie", `${COOKIE}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0`);
   res.json({ ok: true });
 });
 
@@ -265,15 +290,22 @@ app.post(
     const hash = crypto.createHash("sha256");
     await new Promise<void>((resolve, reject) => fs.createReadStream(f.path).on("data", (d) => hash.update(d)).on("end", resolve).on("error", reject));
     const original = path.basename(f.originalname || "capture.pcapng").slice(0, 255);
-    const [ins] = await pool.query("INSERT INTO captures (original_name, stored_name, size_bytes, sha256, status, uploaded_UTC) VALUES (?, '', ?, ?, 'queued', UTC_TIMESTAMP())", [
-      original,
-      f.size,
-      hash.digest("hex"),
-    ]);
-    const id = (ins as any).insertId as number;
-    const stored = `${id}-${safeName(original)}`;
+    // Move the file into place first, then create the row, so a delete can never miss the file.
+    const stored = `${crypto.randomUUID()}-${safeName(original)}`;
     await fsp.rename(f.path, path.join(DIRS.captures, stored));
-    await pool.query("UPDATE captures SET stored_name=? WHERE id=?", [stored, id]);
+    let id: number;
+    try {
+      const [ins] = await pool.query("INSERT INTO captures (original_name, stored_name, size_bytes, sha256, status, uploaded_UTC) VALUES (?, ?, ?, ?, 'queued', UTC_TIMESTAMP())", [
+        original,
+        stored,
+        f.size,
+        hash.digest("hex"),
+      ]);
+      id = (ins as any).insertId as number;
+    } catch (err) {
+      await fsp.rm(path.join(DIRS.captures, stored), { force: true });
+      throw err;
+    }
     queue.push(id);
     void pump();
     log(`capture ${id}: uploaded ${original} (${f.size} bytes)`);
@@ -340,8 +372,11 @@ app.use(express.static(path.join(appRoot, "public")));
 
 app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
   if (err?.code === "LIMIT_FILE_SIZE") return res.status(413).json({ error: `File is larger than ${MAX_UPLOAD / 1048576} MiB.` });
+  const status = Number(err?.status ?? err?.statusCode);
+  if (status >= 400 && status < 500) return res.status(status).json({ error: status === 400 ? "Bad request." : `Request refused (HTTP ${status}).` });
+  if (err?.name === "MulterError") return res.status(400).json({ error: "Bad upload request." });
   log(`error: ${err?.stack ?? err}`);
-  res.status(500).json({ error: err?.message ?? "Internal error" });
+  res.status(500).json({ error: "Internal error; see the app log." });
 });
 
 async function main() {
@@ -350,6 +385,7 @@ async function main() {
   for (const f of await fsp.readdir(DIRS.incoming)) await fsp.rm(path.join(DIRS.incoming, f), { force: true });
   if (!APP_PASSWORD || APP_PASSWORD === "none") throw new Error("APP_PASSWORD is not set; run scripts/install.sh to create the login password.");
   await initDb();
+  await sweepOrphans();
   startBlocklistTimer();
   const retention = () => applyRetention().catch((e) => log(`retention failed: ${e.message}`));
   void retention();

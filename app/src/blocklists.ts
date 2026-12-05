@@ -2,6 +2,7 @@
 // Copyright (C) 2026 UncleJS
 // Public threat blocklists: fetched into MariaDB, refreshed daily, matched against IPs and domains.
 
+import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { pool } from "./db.js";
 import { RangeSet, cidrRange, isExternal } from "./net.js";
@@ -18,12 +19,28 @@ interface Source {
   zip?: boolean;
 }
 
+/** ThreatFox entries not seen for longer than this are not used. */
+const THREATFOX_MAX_AGE_DAYS = Math.max(1, Number(process.env.THREATFOX_MAX_AGE_DAYS || 90) || 90);
+
+/** Canonical form of a URL for exact matching: lower-case scheme and host, no default port, path and query as given. */
+export function normalizeUrl(u: string): string | null {
+  try {
+    const x = new URL(u.trim());
+    if (x.protocol !== "http:" && x.protocol !== "https:") return null;
+    return `${x.protocol}//${x.hostname.toLowerCase().replace(/\.$/, "")}${x.port ? `:${x.port}` : ""}${x.pathname}${x.search}`;
+  } catch {
+    return null;
+  }
+}
+/** URL entries are stored as a hash, so long URLs fit the indexed column. */
+const urlKey = (normalized: string) => "sha256:" + crypto.createHash("sha256").update(normalized).digest("hex");
+
 const ABUSECH_KEY = ((v) => (v && v !== "none" ? v : undefined))(process.env.ABUSECH_AUTH_KEY?.trim());
 
 export const SOURCES: Source[] = [
   { id: "feodo", label: "abuse.ch Feodo Tracker (botnet command-and-control servers)", url: "https://feodotracker.abuse.ch/downloads/ipblocklist.txt", parser: "ip" },
-  { id: "urlhaus", label: "abuse.ch URLhaus (malware download sites, recent)", url: "https://urlhaus-api.abuse.ch/v2/files/exports/{key}/recent.csv", parser: "urlhaus-csv", needsKey: true },
-  { id: "threatfox", label: "abuse.ch ThreatFox (malware IPs and domains)", url: "https://threatfox-api.abuse.ch/v2/files/exports/{key}/full.csv.zip", parser: "threatfox-csv", needsKey: true, zip: true },
+  { id: "urlhaus", label: "abuse.ch URLhaus (malware download URLs, recent)", url: "https://urlhaus-api.abuse.ch/v2/files/exports/{key}/recent.csv", parser: "urlhaus-csv", needsKey: true },
+  { id: "threatfox", label: "abuse.ch ThreatFox (malware IPs, domains and URLs)", url: "https://threatfox-api.abuse.ch/v2/files/exports/{key}/full.csv.zip", parser: "threatfox-csv", needsKey: true, zip: true },
   { id: "spamhaus-drop", label: "Spamhaus DROP (hijacked / criminal networks)", url: "https://www.spamhaus.org/drop/drop_v4.json", parser: "spamhaus-json" },
   { id: "firehol-level1", label: "FireHOL level 1 (attackers, malware, abuse)", url: "https://iplists.firehol.org/files/firehol_level1.netset", parser: "ip" },
 ];
@@ -33,7 +50,7 @@ const IP_RE = /(\d{1,3}(?:\.\d{1,3}){3})(\/\d{1,2})?/;
 const DOMAIN_RE = /^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)+$/;
 
 interface Entry {
-  kind: "ip" | "domain";
+  kind: "ip" | "domain" | "url";
   value: string;
   start?: number;
   end?: number;
@@ -104,9 +121,20 @@ function parse(parser: Parser, text: string): Entry[] {
     if (!line || line.startsWith("#") || line.startsWith(";")) continue;
     if (parser === "urlhaus-csv" || parser === "threatfox-csv") {
       // URLhaus: id, dateadded, url, ... / ThreatFox: first_seen, ioc_id, ioc_value, ioc_type, ...
+      // ThreatFox also has last_seen_utc at index 8 (empty when never seen again).
       const f = csvFields(line);
+      if (parser === "threatfox-csv") {
+        const seen = Date.parse(`${(f[8] || f[0] || "").replace(" ", "T")}Z`);
+        if (!Number.isFinite(seen) || seen < Date.now() - THREATFOX_MAX_AGE_DAYS * 86400000) continue;
+      }
       const type = parser === "threatfox-csv" ? (f[3] ?? "") : "url";
-      if (!["url", "domain", "ip:port"].includes(type)) continue;
+      if (type === "url") {
+        // A malware URL only flags that exact URL, never the whole (often shared) site.
+        const n = normalizeUrl(f[2] ?? "");
+        if (n) out.push({ kind: "url", value: urlKey(n) });
+        continue;
+      }
+      if (type !== "domain" && type !== "ip:port") continue;
       const e = hostEntry(f[2] ?? "");
       if (e) out.push(e);
       continue;
@@ -143,10 +171,11 @@ function parse(parser: Parser, text: string): Entry[] {
 
 async function refreshSource(s: Source): Promise<void> {
   try {
-    if (s.needsKey && !ABUSECH_KEY) throw new Error("needs an abuse.ch Auth-Key (ABUSECH_AUTH_KEY)");
+    const keyError = (msg: string) => Object.assign(new Error(msg), { keyProblem: true });
+    if (s.needsKey && !ABUSECH_KEY) throw keyError("needs an abuse.ch Auth-Key (ABUSECH_AUTH_KEY)");
     const url = s.url.replace("{key}", encodeURIComponent(ABUSECH_KEY ?? ""));
     const res = await fetch(url, { headers: { "User-Agent": "tool-wireshark" }, signal: AbortSignal.timeout(180000) });
-    if (res.status === 401 || res.status === 403) throw new Error(`HTTP ${res.status}: the abuse.ch Auth-Key was not accepted`);
+    if (s.needsKey && (res.status === 401 || res.status === 403)) throw keyError(`HTTP ${res.status}: the abuse.ch Auth-Key was not accepted`);
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const body = Buffer.from(await res.arrayBuffer());
     const entries = parse(s.parser, (s.zip ? unzipFirst(body) : body).toString("utf8"));
@@ -174,6 +203,11 @@ async function refreshSource(s: Source): Promise<void> {
     console.log(`blocklist ${s.id}: ${entries.length} entries`);
   } catch (err) {
     console.log(`blocklist ${s.id} failed: ${(err as Error).message}`);
+    if ((err as Error & { keyProblem?: boolean }).keyProblem) {
+      // Without a valid key the old data must not keep matching.
+      await pool.query("DELETE FROM blocklist_entries WHERE source=?", [s.id]);
+      await pool.query("UPDATE blocklist_sources SET entry_count=0 WHERE source=?", [s.id]);
+    }
     await pool.query(
       `INSERT INTO blocklist_sources (source, url, error) VALUES (?, ?, ?) ON DUPLICATE KEY UPDATE error=VALUES(error)`,
       [s.id, s.url, (err as Error).message.slice(0, 500)],
@@ -181,7 +215,7 @@ async function refreshSource(s: Source): Promise<void> {
   }
 }
 
-let index: { ranges: RangeSet; domains: Map<string, string[]> } | null = null;
+let index: { ranges: RangeSet; domains: Map<string, string[]>; urls: Map<string, string[]> } | null = null;
 
 async function loadIndex(): Promise<void> {
   // Sources renamed or removed in an update leave rows behind; drop them.
@@ -197,7 +231,14 @@ async function loadIndex(): Promise<void> {
     l.push(r.source);
     domains.set(r.value, l);
   }
-  index = { ranges, domains };
+  const [uRows] = await pool.query("SELECT source, value FROM blocklist_entries WHERE kind='url'");
+  const urls = new Map<string, string[]>();
+  for (const r of uRows as any[]) {
+    const l = urls.get(r.value) ?? [];
+    if (!l.includes(r.source)) l.push(r.source);
+    urls.set(r.value, l);
+  }
+  index = { ranges, domains, urls };
 }
 
 let refreshing: Promise<void> | null = null;
@@ -229,6 +270,13 @@ export async function matchIp(ip: string): Promise<string[]> {
 }
 
 /** Which blocklists contain this exact domain. */
+/** Which blocklists contain this exact URL (for example http://host/path?query seen in a plain-HTTP request). */
+export async function matchUrl(url: string): Promise<string[]> {
+  if (!index) await loadIndex();
+  const n = normalizeUrl(url);
+  return n ? (index!.urls.get(urlKey(n)) ?? []) : [];
+}
+
 export async function matchDomain(domain: string): Promise<string[]> {
   if (!index) await loadIndex();
   return index!.domains.get(domain.toLowerCase().replace(/\.$/, "")) ?? [];

@@ -28,6 +28,8 @@ Secret=wireshark-abusech-key,type=env,target=ABUSECH_AUTH_KEY
 Secret=wireshark-app-password,type=env,target=APP_PASSWORD
 # Delete captures and reports older than this many days; 0 = never (default).
 Environment=RETENTION_DAYS=0
+# Ignore ThreatFox entries not seen for longer than this many days.
+Environment=THREATFOX_MAX_AGE_DAYS=90
 
 [Service]
 Restart=on-failure

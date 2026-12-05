@@ -69,7 +69,7 @@ const SCHEMA = [
   `CREATE TABLE IF NOT EXISTS blocklist_entries (
     id BIGINT AUTO_INCREMENT PRIMARY KEY,
     source VARCHAR(40) NOT NULL,
-    kind ENUM('ip','domain') NOT NULL,
+    kind ENUM('ip','domain','url') NOT NULL,
     value VARCHAR(255) NOT NULL,
     range_start INT UNSIGNED NULL,
     range_end INT UNSIGNED NULL,
@@ -98,6 +98,8 @@ export async function initDb(): Promise<void> {
   for (let attempt = 1; ; attempt++) {
     try {
       for (const sql of SCHEMA) await pool.query(sql);
+      // Databases created before URL entries existed.
+      await pool.query("ALTER TABLE blocklist_entries MODIFY kind ENUM('ip','domain','url') NOT NULL");
       // Work interrupted by a restart is not resumed; mark it so the UI does not wait forever.
       await pool.query(
         "UPDATE captures SET status='failed', error='Interrupted by an app restart; upload again.' WHERE status IN ('queued','processing')",
