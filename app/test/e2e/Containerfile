@@ -1,0 +1,10 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
+# End-to-end runner: the app image (for node and /app/node_modules/mysql2) plus the scenarios.
+FROM localhost/wireshark-app-e2e:latest
+LABEL app=wireshark-test
+WORKDIR /app
+COPY run.mjs /e2e/run.mjs
+USER 10001
+ENTRYPOINT []
+CMD ["node", "/e2e/run.mjs"]

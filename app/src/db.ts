@@ -19,7 +19,8 @@ const SCHEMA = [
     last_packet_UTC DATETIME NULL,
     uploaded_UTC DATETIME NOT NULL,
     started_UTC DATETIME NULL,
-    finished_UTC DATETIME NULL
+    finished_UTC DATETIME NULL,
+    attempts INT NOT NULL DEFAULT 0
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4`,
   `CREATE TABLE IF NOT EXISTS reports (
     id INT AUTO_INCREMENT PRIMARY KEY,
@@ -148,6 +149,8 @@ export async function initDb(): Promise<void> {
       await pool.query("ALTER TABLE reports ADD COLUMN IF NOT EXISTS host_map_json LONGTEXT NULL AFTER markdown");
       // Databases created when notes were capped at 500 characters.
       await pool.query("ALTER TABLE marks MODIFY note MEDIUMTEXT NULL");
+      // Databases created before the poison-capture limit: analyses started per capture (see MAX_ATTEMPTS in cleanup.ts).
+      await pool.query("ALTER TABLE captures ADD COLUMN IF NOT EXISTS attempts INT NOT NULL DEFAULT 0");
       // The findings table was written but never read; its content is in the report.
       await pool.query("DROP TABLE IF EXISTS findings");
       await migrateMarkKeys();

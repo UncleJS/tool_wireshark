@@ -14,6 +14,8 @@ import express, { type NextFunction, type Request, type Response } from "express
 import multer from "multer";
 import { analyse, STEPS, type Progress } from "./analyse.js";
 import { blocklistStatus, startBlocklistTimer } from "./blocklists.js";
+import * as cleanup from "./cleanup.js";
+import { type CleanupDeps, type Failure, type Session, markProcessing, parseRetentionDays, pruneExpired, pruneFailures, realFs, recordFailure, saveReport, sessionAlive as alive } from "./cleanup.js";
 import { initDb, markKeyReady, pool, pruneCaches } from "./db.js";
 import { ABUSE_KEY, GEO_LOOKUP, VT_KEY } from "./enrich.js";
 import { buildHostMap } from "./hostmap.js";
@@ -23,20 +25,21 @@ import { isoUtc } from "./time.js";
 const PORT = Number(process.env.PORT || 10350);
 const DATA = process.env.DATA_DIR || "/data";
 const MAX_UPLOAD = Number(process.env.MAX_UPLOAD_MB || 2048) * 1024 * 1024;
-const RETENTION_DAYS = Math.max(0, Number(process.env.RETENTION_DAYS || 0) || 0);
 const APP_PASSWORD = process.env.APP_PASSWORD ?? "";
 const DIRS = { incoming: path.join(DATA, "incoming"), captures: path.join(DATA, "captures"), reports: path.join(DATA, "reports"), work: path.join(DATA, "work") };
 const here = path.dirname(fileURLToPath(import.meta.url));
 const appRoot = path.resolve(here, "..");
 
 const log = (msg: string) => console.log(`${isoUtc(new Date())} ${msg}`);
+const RETENTION_DAYS = parseRetentionDays(process.env.RETENTION_DAYS, log);
 const safeName = (n: string) => n.replace(/[^A-Za-z0-9._-]+/g, "_").replace(/^\.+/, "").slice(0, 120) || "capture";
 const iso = (d: Date | null) => (d ? isoUtc(new Date(d)) : null);
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
-/** Route ids: positive integers only. */
+/** Route ids: plain decimal positive integers within the INT column range ("1e3", "0x10", "1.0", "+5" are refused). */
 const idParam = (v: unknown) => {
+  if (typeof v !== "string" || !/^[1-9]\d{0,9}$/.test(v)) return null;
   const n = Number(v);
-  return Number.isInteger(n) && n > 0 ? n : null;
+  return n <= 2147483647 ? n : null;
 };
 
 // ---------------------------------------------------------------- queue (one analysis at a time)
@@ -44,6 +47,20 @@ const idParam = (v: unknown) => {
 const queue: number[] = [];
 let busy = false;
 let current: number | null = null;
+/** Captures between the re-run request and the queue push (the re-run checks await the DB). */
+const rerunning = new Set<number>();
+/** Captures a delete or retention is removing right now (a re-run of one is refused). */
+const deleting = new Set<number>();
+
+/** What the cleanup jobs (cleanup.ts) work on. */
+const cdeps: CleanupDeps = {
+  query: async (sql, params) => (await pool.query(sql, params))[0],
+  dirs: DIRS,
+  state: { queue, current: () => current, rerunning, deleting },
+  log,
+  now: Date.now,
+  fs: realFs,
+};
 
 /** Live progress of the capture being analysed. Kept in memory: ticks are too frequent for the DB. */
 interface LiveProgress { id: number; step: number; total: number | null; done: number; started: number; stepStarted: number }
@@ -65,7 +82,7 @@ async function runOne(id: number) {
   const [rows] = await pool.query("SELECT * FROM captures WHERE id=?", [id]);
   const cap = (rows as any[])[0];
   if (!cap) return;
-  await pool.query("UPDATE captures SET status='processing', started_UTC=UTC_TIMESTAMP() WHERE id=?", [id]);
+  await markProcessing(cdeps.query, id);
   const file = path.join(DIRS.captures, cap.stored_name);
   const workDir = path.join(DIRS.work, String(id));
   try {
@@ -77,27 +94,28 @@ async function runOne(id: number) {
     const md = renderReport(a, cap.original_name, new Date(), map);
     const hostMap = JSON.stringify(map);
     const reportName = `${id}-${safeName(cap.original_name).replace(/\.(pcapng|pcap|cap)$/i, "")}.md`;
-    await fsp.writeFile(path.join(DIRS.reports, reportName), md);
     const c = (s: string) => a.findings.filter((f) => f.severity === s).length;
-    const conn = await pool.getConnection();
-    try {
-      await conn.beginTransaction();
-      await conn.query(
-        `INSERT INTO reports (capture_id, file_name, markdown, host_map_json, high_count, medium_count, low_count, created_UTC) VALUES (?,?,?,?,?,?,?,UTC_TIMESTAMP())
-         ON DUPLICATE KEY UPDATE file_name=VALUES(file_name), markdown=VALUES(markdown), host_map_json=VALUES(host_map_json), high_count=VALUES(high_count), medium_count=VALUES(medium_count), low_count=VALUES(low_count), created_UTC=VALUES(created_UTC)`,
-        [id, reportName, md, hostMap, c("high"), c("medium"), c("low")],
-      );
-      await conn.query(
-        "UPDATE captures SET status='done', stage=NULL, error=NULL, packet_count=?, first_packet_UTC=?, last_packet_UTC=?, finished_UTC=UTC_TIMESTAMP() WHERE id=?",
-        [a.ex.packetCount, new Date(a.ex.firstTime * 1000), new Date(a.ex.lastTime * 1000), id],
-      );
-      await conn.commit();
-    } catch (err) {
-      await conn.rollback();
-      throw err;
-    } finally {
-      conn.release();
-    }
+    await saveReport(realFs, DIRS.reports, reportName, md, async () => {
+      const conn = await pool.getConnection();
+      try {
+        await conn.beginTransaction();
+        await conn.query(
+          `INSERT INTO reports (capture_id, file_name, markdown, host_map_json, high_count, medium_count, low_count, created_UTC) VALUES (?,?,?,?,?,?,?,UTC_TIMESTAMP())
+           ON DUPLICATE KEY UPDATE file_name=VALUES(file_name), markdown=VALUES(markdown), host_map_json=VALUES(host_map_json), high_count=VALUES(high_count), medium_count=VALUES(medium_count), low_count=VALUES(low_count), created_UTC=VALUES(created_UTC)`,
+          [id, reportName, md, hostMap, c("high"), c("medium"), c("low")],
+        );
+        await conn.query(
+          "UPDATE captures SET status='done', stage=NULL, error=NULL, packet_count=?, first_packet_UTC=?, last_packet_UTC=?, finished_UTC=UTC_TIMESTAMP() WHERE id=?",
+          [a.ex.packetCount, new Date(a.ex.firstTime * 1000), new Date(a.ex.lastTime * 1000), id],
+        );
+        await conn.commit();
+      } catch (err) {
+        await conn.rollback();
+        throw err;
+      } finally {
+        conn.release();
+      }
+    }, log);
     log(`capture ${id}: done (${a.findings.length} findings)`);
   } catch (err) {
     log(`capture ${id}: failed: ${err instanceof Error ? (err.stack ?? err.message) : String(err)}`);
@@ -129,88 +147,35 @@ async function pump() {
   }
 }
 
-// ---------------------------------------------------------------- delete and retention
+// ---------------------------------------------------------------- delete and retention (cleanup.ts)
 
-/** Remove a capture, its report file and its DB rows (the report cascades). False if it is being analysed. */
-async function deleteCapture(id: number): Promise<boolean> {
-  if (current === id) return false;
-  const qi = queue.indexOf(id);
-  if (qi >= 0) queue.splice(qi, 1);
-  const [rows] = await pool.query("SELECT c.stored_name, r.file_name FROM captures c LEFT JOIN reports r ON r.capture_id=c.id WHERE c.id=?", [id]);
-  const r = (rows as any[])[0];
-  if (!r) return true;
-  if (r.stored_name) await fsp.rm(path.join(DIRS.captures, path.basename(r.stored_name)), { force: true });
-  if (r.file_name) await fsp.rm(path.join(DIRS.reports, path.basename(r.file_name)), { force: true });
-  await pool.query("DELETE FROM captures WHERE id=?", [id]);
-  log(`capture ${id}: deleted`);
-  return true;
-}
-
-/** Capture and report files that no database row refers to (left over from a crash). */
-async function sweepOrphans() {
-  const [rows] = await pool.query("SELECT c.stored_name, r.file_name FROM captures c LEFT JOIN reports r ON r.capture_id=c.id");
-  const keep = new Set<string>();
-  for (const r of rows as any[]) {
-    if (r.stored_name) keep.add(path.basename(r.stored_name));
-    if (r.file_name) keep.add(path.basename(r.file_name));
-  }
-  let n = 0;
-  for (const dir of [DIRS.captures, DIRS.reports])
-    for (const f of await fsp.readdir(dir))
-      if (!keep.has(f)) {
-        await fsp.rm(path.join(dir, f), { force: true, recursive: true });
-        n++;
-      }
-  if (n) log(`removed ${n} file(s) with no capture record`);
-}
-
-/** Captures left queued or half-analysed by a restart: queue them again when the file is still there. */
+const deleteCapture = (id: number) => cleanup.deleteCapture(cdeps, id);
+const sweepOrphans = () => cleanup.sweepOrphans(cdeps);
+const applyRetention = () => cleanup.applyRetention(cdeps, RETENTION_DAYS);
 async function requeueInterrupted() {
-  const [rows] = await pool.query("SELECT id, stored_name FROM captures WHERE status IN ('queued','processing') ORDER BY id");
-  for (const r of rows as { id: number; stored_name: string }[]) {
-    let present = true;
-    try {
-      await fsp.access(path.join(DIRS.captures, path.basename(r.stored_name)));
-    } catch {
-      present = false;
-    }
-    if (present) {
-      await pool.query("UPDATE captures SET status='queued', stage=NULL, error=NULL WHERE id=?", [r.id]);
-      if (!queue.includes(r.id)) queue.push(r.id);
-      log(`capture ${r.id}: interrupted by a restart, queued again`);
-    } else {
-      await pool.query("UPDATE captures SET status='failed', stage=NULL, error='Interrupted by an app restart and the capture file is gone; upload it again.', finished_UTC=UTC_TIMESTAMP() WHERE id=?", [r.id]);
-    }
-  }
+  await cleanup.requeueInterrupted(cdeps);
   if (queue.length) void pump();
-}
-
-async function applyRetention() {
-  if (!RETENTION_DAYS) return;
-  const [rows] = await pool.query("SELECT id FROM captures WHERE uploaded_UTC < UTC_TIMESTAMP() - INTERVAL ? DAY AND status IN ('done','failed')", [RETENTION_DAYS]);
-  for (const r of rows as any[]) await deleteCapture(r.id);
-  if ((rows as any[]).length) log(`retention: removed ${(rows as any[]).length} capture(s) older than ${RETENTION_DAYS} days`);
 }
 
 // ---------------------------------------------------------------- login (one shared password, session cookie)
 
 /** Session tokens. A session ends after SESSION_IDLE_HOURS without a request, or SESSION_MAX_DAYS after login,
- *  whichever comes first; expired ones are pruned every 10 minutes. */
-const sessions = new Map<string, { created: number; lastSeen: number }>();
+ *  whichever comes first; expired ones (and expired login failures) are pruned every 10 minutes. */
+const sessions = new Map<string, Session>();
 const SESSION_IDLE_MS = Math.max(0.1, Number(process.env.SESSION_IDLE_HOURS || 12) || 12) * 3600 * 1000;
 const SESSION_MAX_MS = Math.max(0.01, Number(process.env.SESSION_MAX_DAYS || 7) || 7) * 86400 * 1000;
-const sessionAlive = (s: { created: number; lastSeen: number }, now: number) => now - s.lastSeen < SESSION_IDLE_MS && now - s.created < SESSION_MAX_MS;
+const sessionAlive = (s: Session, now: number) => alive(s, now, SESSION_IDLE_MS, SESSION_MAX_MS);
 setInterval(() => {
   const now = Date.now();
-  for (const [k, v] of sessions) if (!sessionAlive(v, now)) sessions.delete(k);
+  pruneExpired(sessions, (v) => sessionAlive(v, now));
+  pruneFailures(failures, now);
 }, 10 * 60 * 1000).unref();
 /** Unique name: browsers share cookies between all ports of a host, so a generic "session" would clash with other apps. */
 const COOKIE = "wireshark_session";
 const sha = (s: string) => crypto.createHash("sha256").update(s).digest();
 /** Wrong passwords per client address; the 11th try within the window is refused. */
-const failures = new Map<string, { count: number; first: number }>();
+const failures = new Map<string, Failure>();
 const FAIL_LIMIT = 10;
-const FAIL_WINDOW_MS = 15 * 60 * 1000;
 
 /** The caller's session token, refreshing its idle timer; null when missing or expired. */
 function sessionOf(req: Request): string | null {
@@ -330,14 +295,12 @@ app.get("/api/health", (_req, res) => {
 app.post("/api/login", express.json({ limit: "4kb" }), (req, res) => {
   const ip = req.socket.remoteAddress ?? "?";
   const now = Date.now();
-  for (const [k, v] of failures) if (now - v.first > FAIL_WINDOW_MS) failures.delete(k);
+  pruneFailures(failures, now);
   if ((failures.get(ip)?.count ?? 0) >= FAIL_LIMIT)
     return res.status(429).json({ error: "Too many wrong passwords. Try again in 15 minutes." });
   const given = typeof req.body?.password === "string" ? req.body.password : "";
   if (!crypto.timingSafeEqual(sha(given), sha(APP_PASSWORD))) {
-    const cur = failures.get(ip) ?? { count: 0, first: Date.now() };
-    cur.count++;
-    failures.set(ip, cur);
+    recordFailure(failures, ip, Date.now());
     log(`login failed from ${ip}`);
     return res.status(401).json({ error: "Wrong password." });
   }
@@ -406,7 +369,7 @@ app.post(
       const stored = `${crypto.randomUUID()}-${safeName(original)}`;
       await fsp.rename(f.path, path.join(DIRS.captures, stored));
       try {
-        const [ins] = await pool.query("INSERT INTO captures (original_name, stored_name, size_bytes, sha256, status, uploaded_UTC) VALUES (?, ?, ?, ?, 'queued', UTC_TIMESTAMP())", [
+        const [ins] = await pool.query("INSERT INTO captures (original_name, stored_name, size_bytes, sha256, status, attempts, uploaded_UTC) VALUES (?, ?, ?, ?, 'queued', 0, UTC_TIMESTAMP())", [
           original,
           stored,
           f.size,
@@ -501,34 +464,14 @@ function contentDisposition(id: number, fileName: string, originalName: string):
   return `attachment; filename="${ascii}"; filename*=UTF-8''${encoded}`;
 }
 
-/** Captures between the re-run request and the queue push (the checks below await the DB). */
-const rerunning = new Set<number>();
-
 app.post(
   "/api/captures/:id/rerun",
   async (req, res) => {
     const id = idParam(req.params.id);
     if (id === null) return res.status(400).json({ error: "Bad id." });
-    if (current === id || queue.includes(id) || rerunning.has(id)) return res.status(409).json({ error: "This capture is already queued or being analysed." });
-    rerunning.add(id);
-    try {
-      const [rows] = await pool.query("SELECT stored_name FROM captures WHERE id=?", [id]);
-      const cap = (rows as any[])[0];
-      if (!cap) return res.status(404).json({ error: "No such capture." });
-      try {
-        await fsp.access(path.join(DIRS.captures, path.basename(cap.stored_name)));
-      } catch {
-        return res.status(410).json({ error: "The capture file is gone; upload it again." });
-      }
-      // The old report stays readable in the DB until the new one replaces it.
-      await pool.query("UPDATE captures SET status='queued', stage=NULL, error=NULL WHERE id=?", [id]);
-      queue.push(id);
-    } finally {
-      rerunning.delete(id);
-    }
-    void pump();
-    log(`capture ${id}: re-run requested`);
-    res.status(202).json({ id });
+    const r = await cleanup.requestRerun(cdeps, id);
+    if (r.status === 202) void pump();
+    res.status(r.status).json(r.body);
   },
 );
 
@@ -709,7 +652,7 @@ app.delete(
   async (req, res) => {
     const id = idParam(req.params.id);
     if (id === null) return res.status(400).json({ error: "Bad id." });
-    if (!(await deleteCapture(id))) return res.status(409).json({ error: "This capture is being analysed right now; delete it when it has finished." });
+    if (!(await deleteCapture(id))) return res.status(409).json({ error: "This capture is being analysed or re-queued right now; delete it when it has finished." });
     res.json({ ok: true });
   },
 );
@@ -731,10 +674,11 @@ app.use((err: any, _req: Request, res: Response, _next: NextFunction) => {
 async function main() {
   for (const d of Object.values(DIRS)) await fsp.mkdir(d, { recursive: true });
   // Leftover partial uploads from a crash.
-  for (const f of await fsp.readdir(DIRS.incoming)) await fsp.rm(path.join(DIRS.incoming, f), { force: true });
+  await cleanup.cleanIncoming(cdeps);
   if (!APP_PASSWORD || APP_PASSWORD === "none") throw new Error("APP_PASSWORD is not set; run scripts/install.sh to create the login password.");
   await initDb();
   await sweepOrphans();
+  await cleanup.sweepWork(cdeps);
   startBlocklistTimer();
   const hourly = async () => {
     await applyRetention().catch((e) => log(`retention failed: ${errText(e)}`));

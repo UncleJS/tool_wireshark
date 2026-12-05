@@ -1,0 +1,33 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
+# Test app: the e2e image built from the working tree (never the real wireshark-app image), short retention, no Suricata (nothing listens on 10351), no lookups.
+[Unit]
+Description=tool_wireshark test: web app
+Wants=wireshark-test-db.service
+After=wireshark-test-db.service
+
+[Container]
+ContainerName=wireshark-test-app
+Image=localhost/wireshark-app-e2e:latest
+Pull=never
+Pod=wireshark-test.pod
+Label=app=wireshark-test
+Volume=wireshark-test-data.volume:/data
+Environment=PORT=10350
+Environment=DATA_DIR=/data
+Environment=DB_HOST=127.0.0.1
+Environment=DB_PORT=3306
+Environment=DB_NAME=wireshark
+Environment=DB_USER=wireshark
+Environment=SURICATA_URL=http://127.0.0.1:10351
+Environment=RETENTION_DAYS=1
+Environment=GEO_LOOKUP=off
+Secret=wireshark-test-db-password,type=env,target=DB_PASSWORD
+Secret=wireshark-test-vt-key,type=env,target=VT_API_KEY
+Secret=wireshark-test-abuseipdb-key,type=env,target=ABUSEIPDB_API_KEY
+Secret=wireshark-test-abusech-key,type=env,target=ABUSECH_AUTH_KEY
+Secret=wireshark-test-app-password,type=env,target=APP_PASSWORD
+
+[Service]
+Restart=on-failure
+RestartSec=5s

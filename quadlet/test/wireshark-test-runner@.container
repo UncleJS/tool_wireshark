@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
+# Template: one end-to-end phase per instance, e.g. wireshark-test-runner@setup-a.service.
+# Runs inside the test pod, with the test data volume and the DB credentials. No [Install]: never autostarts.
+[Unit]
+Description=tool_wireshark test: e2e runner %i
+After=wireshark-test-db.service wireshark-test-app.service
+
+[Container]
+ContainerName=wireshark-test-runner-%i
+Image=localhost/wireshark-test-runner:latest
+Pull=never
+Pod=wireshark-test.pod
+Label=app=wireshark-test
+Volume=wireshark-test-data.volume:/data
+Environment=DATA_DIR=/data
+Environment=APP_URL=http://127.0.0.1:10350
+Environment=DB_HOST=127.0.0.1
+Environment=DB_PORT=3306
+Environment=DB_NAME=wireshark
+Environment=DB_USER=wireshark
+Secret=wireshark-test-db-password,type=env,target=DB_PASSWORD
+Secret=wireshark-test-app-password,type=env,target=APP_PASSWORD
+Exec=node /e2e/run.mjs %i
+
+[Service]
+Type=oneshot

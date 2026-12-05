@@ -1,0 +1,24 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
+# Test MariaDB, reachable only inside the test pod on 127.0.0.1:3306 (no PublishPort). Time zone forced to UTC.
+[Unit]
+Description=tool_wireshark test: MariaDB
+
+[Container]
+ContainerName=wireshark-test-db
+Image=docker.io/library/mariadb:12.3
+Pod=wireshark-test.pod
+Label=app=wireshark-test
+Volume=wireshark-test-db.volume:/var/lib/mysql
+Environment=MARIADB_DATABASE=wireshark
+Environment=MARIADB_USER=wireshark
+Secret=wireshark-test-db-password,type=env,target=MARIADB_PASSWORD
+Secret=wireshark-test-db-root-password,type=env,target=MARIADB_ROOT_PASSWORD
+Exec=--default-time-zone=+00:00
+HealthCmd=healthcheck.sh --connect --innodb_initialized
+HealthInterval=5s
+HealthStartPeriod=60s
+
+[Service]
+Restart=on-failure
+RestartSec=5s

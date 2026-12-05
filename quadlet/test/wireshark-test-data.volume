@@ -1,0 +1,8 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
+[Unit]
+Description=tool_wireshark test: data volume
+
+[Volume]
+VolumeName=wireshark-test-data
+Label=app=wireshark-test

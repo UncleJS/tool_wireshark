@@ -32,7 +32,13 @@ Upload a Wireshark capture (`.pcap` / `.pcapng`) in your browser and get a plain
 - [Whitelist, blacklist and to-do](#whitelist-blacklist-and-to-do)
 - [Search](#search)
 - [Lifecycle scripts](#lifecycle-scripts)
+- [Testing](#testing)
+  - [Unit and property tests](#unit-and-property-tests)
+  - [End-to-end tests](#end-to-end-tests)
 - [Settings](#settings)
+- [Restarts and start-up cleanup](#restarts-and-start-up-cleanup)
+  - [Interrupted analyses](#interrupted-analyses)
+  - [Start-up cleanup](#start-up-cleanup)
 - [Data and privacy](#data-and-privacy)
 - [HTTP API](#http-api)
 - [License](#license)
@@ -325,11 +331,39 @@ All scripts are in [`scripts/`](scripts/), work from any directory, and support 
 | `start.sh` | Starts the pod, waits for `/api/health`, and prints the URLs. |
 | `stop.sh` | Stops the app, Suricata, the database and the pod. |
 | `restart.sh` | `stop.sh`, then `start.sh`. |
+| `test.sh [--unit-only\|--e2e-only] [--keep]` | Runs the unit and property tests, then the end-to-end tests in a throwaway pod (see [Testing](#testing)). |
 | `uninstall.sh [--purge] [--remove-quadlets]` | Removes the pod, containers, images and secrets. `--purge` also deletes the volumes (all captures, reports and the database). `--remove-quadlets` also removes the units. With both flags nothing from this repo is left behind; the script checks this and exits non-zero if something remains. |
 
 `uninstall.sh` without `--purge` keeps the database volume but removes the secrets, including the database password, so the old database can't be opened by a new install. `install.sh` detects this and stops. Either start fresh with `scripts/uninstall.sh --purge`, or recreate `wireshark-db-password` and `wireshark-db-root-password` with the old values before running `install.sh` again.
 
+`uninstall.sh` also removes anything left by the test stack (`wireshark-test*`): its containers, pod, images and secrets always, its volumes only with `--purge`, and its units only with `--remove-quadlets`.
+
 Images are built by `build.sh` (the units use `Image=` with `Pull=never`), not by Quadlet `.build` units.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Testing
+
+`scripts/test.sh` runs everything in containers and never touches the real pod, volumes, secrets or database. It exits 0 only if everything passed.
+
+| Flag | Does |
+|---|---|
+| (none) | Unit and property tests, then the end-to-end tests. |
+| `--unit-only` | Only the unit and property tests. |
+| `--e2e-only` | Only the end-to-end tests. |
+| `--keep` | Keeps the end-to-end pod, volumes, secrets, images and units for debugging. Remove them later with `scripts/uninstall.sh`. |
+
+[↑ Back to TOC](#table-of-contents)
+
+### Unit and property tests
+
+Built with `podman build --target test` from [`app/Containerfile`](app/Containerfile) and run with `node:test` and `fast-check` (`app/test/*.test.mjs`). The test image is removed afterwards.
+
+[↑ Back to TOC](#table-of-contents)
+
+### End-to-end tests
+
+The scenarios run in an isolated throwaway pod `wireshark-test` with its own database, data volume and random secrets, published on `127.0.0.1:10352` only. Its app image `localhost/wireshark-app-e2e` is built from the working tree on every run; the real `localhost/wireshark-app` image is never replaced. For each scenario the script runs a setup step, restarts the test app, then runs a verify step. The test stack is removed when the script exits, also on failure or Ctrl-C, unless `--keep` is given. `--unit-only` never touches it.
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -344,7 +378,7 @@ Environment variables of the app container (set in [`quadlet/wireshark-app.conta
 | `VT_SPACING_MS` | `15500` | Pause between VirusTotal lookups. |
 | `BLOCKLIST_REFRESH_HOURS` | `24` | How often the blocklists are downloaded again. |
 | `THREATFOX_MAX_AGE_DAYS` | `90` | ThreatFox entries last seen longer ago than this are not used. |
-| `RETENTION_DAYS` | `0` | Delete finished captures and their reports this many days after upload. `0` = never. |
+| `RETENTION_DAYS` | `0` | Delete finished captures and their reports this many days after upload. `0` = never. Only a whole number from 0 to 36500 is accepted; anything else (e.g. `0.5`, `-1`, `abc`) logs an error and turns retention off. Captures that are queued, being analysed or being re-run are skipped. |
 | `GEO_LOOKUP` | `on` | `off`, `no`, `false` or `0` skips all ip-api.com geolocation lookups (plain HTTP; they send addresses to a third party). Set in the quadlet as `Environment=GEO_LOOKUP=on`. |
 | `ANALYSE_TIMEOUT_MIN` | `120` | tshark watchdog: a capture that takes longer fails and the queue moves on. |
 | `BLOCKLIST_MAX_MB` | `512` | Cap on the size of one blocklist download. |
@@ -356,6 +390,26 @@ Environment variables of the app container (set in [`quadlet/wireshark-app.conta
 Only `GEO_LOOKUP` is set in the quadlet; the others use these defaults from the code. To change one, add an `Environment=NAME=value` line to the matching unit in `quadlet/`, then run `scripts/install.sh` and `scripts/restart.sh`.
 
 Blocklists: abuse.ch Feodo Tracker, Spamhaus DROP and FireHOL level 1, plus abuse.ch URLhaus and ThreatFox when an abuse.ch Auth-Key is set (see [API keys](#api-keys)). The status line in the UI and each report show which lists were used. The status line also shows whether geo lookup is on or off.
+
+[↑ Back to TOC](#table-of-contents)
+
+## Restarts and start-up cleanup
+
+### Interrupted analyses
+
+A capture that was queued or being analysed when the app stopped is queued again on start. Each start of an analysis counts as an attempt, and app restarts count too. After 3 interrupted attempts the capture is marked failed with an error starting "Interrupted 3 times". The file is kept; **Re-run** resets the count and tries again.
+
+[↑ Back to TOC](#table-of-contents)
+
+### Start-up cleanup
+
+On start the app:
+
+- empties `incoming/`;
+- removes stray `work/` folders;
+- removes files in `captures/` and `reports/` that have no matching database row.
+
+If the database has no captures at all while those folders still hold files (for example a wrong database, or a wiped database volume), the orphan sweep is skipped and a warning "orphan sweep skipped" is logged, so files are never lost to an empty database.
 
 [↑ Back to TOC](#table-of-contents)
 

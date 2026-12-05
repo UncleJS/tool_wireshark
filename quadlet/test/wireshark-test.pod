@@ -1,0 +1,11 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
+# Copyright (C) 2026 UncleJS
+# Throwaway end-to-end test pod (scripts/test.sh). Only the app port is published, on loopback.
+[Unit]
+Description=tool_wireshark test: pod
+
+[Pod]
+PodName=wireshark-test
+Label=app=wireshark-test
+PublishPort=127.0.0.1:10352:10350
+Network=pasta
