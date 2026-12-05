@@ -93,3 +93,5 @@ body.report-open main { max-width: none; }
 .mark-filter .mf[aria-pressed="true"], .mark-filter .mf[aria-pressed="true"]:hover { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
 .mark-filter .mf-note { color: var(--muted); margin-left: .3rem; }
 .markdown tr[hidden] { display: none; }
+.mark-pick .btn.pick.on.whitelist { background: #1f7a3d; border-color: #1f7a3d; color: #fff; }
+.mark-pick .btn.pick.on.blacklist { background: #b42318; border-color: #b42318; color: #fff; }

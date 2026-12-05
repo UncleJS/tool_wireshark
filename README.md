@@ -236,7 +236,7 @@ In a report, every row in **Threats and red flags**, **Things worth a look** and
 | **☐ To-do** | That one line of that one report | Adds the line to the to-do list. |
 
 - Whitelist and blacklist are labels only: they don't change severities or findings.
-- If a line has more than one IP address, the button asks which one to mark. Lines without an IP address can only get a to-do.
+- If a line has more than one IP address, **White** or **Black** opens a list of them. Click each address to add it to or remove it from that list, use **All** to add every address, and **Close** when done. Addresses on the list light up green (whitelist) or red (blacklist). Lines without an IP address can only get a to-do.
 - A host is on one list at a time: blacklisting a whitelisted host moves it to the blacklist, and the other way round.
 - To remove a mark, click its button again, then click **Remove?** within 5 seconds.
 - The marks show only in the web view; the downloaded `.md` doesn't include them.

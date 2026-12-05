@@ -382,6 +382,7 @@ function refreshMarks(el = $("#report")) {
       if (b.disabled) b.title = "No IP address on this line";
       if (!b.classList.contains("armed")) b.textContent = { whitelist: "✓ White", blacklist: "⛔ Black", todo: todo?.done_UTC ? "☑ To-do" : "☐ To-do" }[k];
     }
+    if (!tr.querySelector(".mark-pick").hidden) renderPick(tr);
     tr.dataset.marks = Object.keys(has).filter((k) => has[k]).join(" ");
     tr.querySelector(".mark-tags").innerHTML = [
       ...hm.map((m) => `<span class="mtag ${m.kind}">${m.kind === "whitelist" ? "Whitelisted" : "Blacklisted"}: ${escapeHtml(m.host)}</span>`),
@@ -455,17 +456,22 @@ function alertLine(tr, msg) { tr.querySelector(".mark-tags").insertAdjacentHTML(
 
 /** Mark buttons: set a mark; on a set mark, the first click arms "Remove?" and the second within 5 s removes it. */
 async function onMarkClick(e) {
-  const pick = e.target.closest(".mark-pick button");
-  if (pick) {
-    const tr = pick.closest("tr");
-    tr.querySelector(".mark-pick").hidden = true;
-    return addMark(tr, pick.dataset.kind, pick.dataset.host);
-  }
+  const pb = e.target.closest(".mark-pick button");
+  if (pb) return onPickClick(pb);
   const b = e.target.closest(".mk");
   if (!b) return;
   const tr = b.closest("tr");
   const kind = b.dataset.kind;
   const hosts = tr.dataset.hosts ? tr.dataset.hosts.split(" ") : [];
+  // Several addresses on the line: White / Black open a chooser where each address is toggled on its own.
+  if (kind !== "todo" && hosts.length > 1) {
+    const box = tr.querySelector(".mark-pick");
+    if (!box.hidden && box.dataset.kind === kind) { box.hidden = true; return; }
+    box.dataset.kind = kind;
+    box.hidden = false;
+    renderPick(tr);
+    return;
+  }
   const existing = kind === "todo" ? [todoMark(tr.dataset.section, tr.dataset.text)].filter(Boolean) : hosts.map(hostMark).filter((m) => m && m.kind === kind);
   if (existing.length) {
     if (!b.classList.contains("armed")) {
@@ -478,13 +484,33 @@ async function onMarkClick(e) {
     for (const m of existing) await removeMark(m.id);
     return;
   }
-  if (kind === "todo") return addMark(tr, kind);
-  if (hosts.length === 1) return addMark(tr, kind, hosts[0]);
-  // Several addresses on the line: ask which one.
+  return kind === "todo" ? addMark(tr, kind) : addMark(tr, kind, hosts[0]);
+}
+
+/** The address chooser: one toggle per address (lit while on this list), All, and Close. */
+function renderPick(tr) {
   const box = tr.querySelector(".mark-pick");
-  box.innerHTML = `<small>${kind === "whitelist" ? "Whitelist" : "Blacklist"} which address?</small>` +
-    hosts.map((h) => `<button type="button" class="btn" data-kind="${kind}" data-host="${escapeHtml(h)}">${escapeHtml(h)}</button>`).join("");
-  box.hidden = !box.hidden;
+  const kind = box.dataset.kind;
+  const hosts = tr.dataset.hosts.split(" ");
+  box.innerHTML = `<small>${kind === "whitelist" ? "Whitelist" : "Blacklist"} addresses (click to add or remove):</small>` +
+    hosts.map((h) => {
+      const m = hostMark(h);
+      const on = m?.kind === kind;
+      const other = m && !on ? ` title="Now on the ${m.kind}; clicking moves it"` : "";
+      return `<button type="button" class="btn pick${on ? ` on ${kind}` : ""}" data-host="${escapeHtml(h)}" aria-pressed="${on}"${other}>${on ? (kind === "whitelist" ? "✓ " : "⛔ ") : ""}${escapeHtml(h)}</button>`;
+    }).join("") +
+    `<button type="button" class="btn pick-all">All</button><button type="button" class="btn pick-close">Close</button>`;
+}
+
+async function onPickClick(pb) {
+  const tr = pb.closest("tr");
+  const box = tr.querySelector(".mark-pick");
+  const kind = box.dataset.kind;
+  if (pb.classList.contains("pick-close")) { box.hidden = true; return; }
+  const hosts = pb.classList.contains("pick-all") ? tr.dataset.hosts.split(" ").filter((h) => hostMark(h)?.kind !== kind) : [pb.dataset.host];
+  box.querySelectorAll("button").forEach((x) => (x.disabled = true));
+  if (!pb.classList.contains("pick-all") && hostMark(pb.dataset.host)?.kind === kind) await removeMark(hostMark(pb.dataset.host).id);
+  else for (const h of hosts) await addMark(tr, kind, h);
 }
 
 /** Open the tab holding a marked line, scroll to it and flash it. */
