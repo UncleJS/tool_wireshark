@@ -15,7 +15,16 @@ Upload a Wireshark capture (`.pcap` / `.pcapng`) in your browser and get a plain
 - [Requirements](#requirements)
 - [Install and run](#install-and-run)
 - [Login and access](#login-and-access)
+  - [Set the login password](#set-the-login-password)
+  - [If you didn't set one](#if-you-didnt-set-one)
+  - [See the current password](#see-the-current-password)
+  - [Login behaviour](#login-behaviour)
 - [API keys](#api-keys)
+  - [Get the keys](#get-the-keys)
+  - [Add or change keys](#add-or-change-keys)
+  - [Check that a key works](#check-that-a-key-works)
+  - [Remove a key](#remove-a-key)
+  - [How the abuse.ch lists are matched](#how-the-abusech-lists-are-matched)
 - [Deleting captures](#deleting-captures)
 - [Lifecycle scripts](#lifecycle-scripts)
 - [Settings](#settings)
@@ -87,14 +96,52 @@ scripts/install.sh   # secrets, images, Quadlet units
 scripts/start.sh     # starts the pod and prints the URLs
 ```
 
-The first `install.sh` prints the web login password once. Then open `http://<this-host>:10350` from any machine on the LAN, log in, and drop a capture onto the page. Reports can be viewed in the browser or downloaded as `.md`.
+The first `install.sh` prints the web login password once; to choose your own instead, see [Set the login password](#set-the-login-password). Then open `http://<this-host>:10350` from any machine on the LAN, log in, and drop a capture onto the page. Reports can be viewed in the browser or downloaded as `.md`.
 
 [↑ Back to TOC](#table-of-contents)
 
 ## Login and access
 
-- One shared password, stored as the Podman secret `wireshark-app-password`. If `APP_PASSWORD` isn't given, `install.sh` generates a random one and prints it once.
-- Set your own, or change it: `APP_PASSWORD=... scripts/install.sh`, then `scripts/restart.sh`.
+The web page asks for one shared password. It is stored in the Podman secret `wireshark-app-password`; there is no config file to edit.
+
+### Set the login password
+
+`APP_PASSWORD` is an environment variable you put **in front of the install command**, on the same line. Run this from the repo folder:
+
+```bash
+APP_PASSWORD='choose-a-password' scripts/install.sh
+scripts/restart.sh
+```
+
+- Use single quotes, so characters like `$`, `!` or spaces are taken literally.
+- Start the line with a space if your shell is set to keep such lines out of its history (bash: `HISTCONTROL=ignorespace`).
+- The same two commands change the password later. Running `install.sh` again is safe: it keeps the database, captures and other keys.
+- `scripts/restart.sh` is needed because the app reads the password when it starts. Everyone has to log in again afterwards.
+
+[↑ Back to TOC](#table-of-contents)
+
+### If you didn't set one
+
+On the first `scripts/install.sh` without `APP_PASSWORD`, a random password is generated and printed once, in a line like:
+
+```text
+2026-12-05 07:47:50 Web login password (shown only now, write it down): ...
+```
+
+Later runs of `install.sh` without `APP_PASSWORD` keep the existing password and don't print it.
+
+[↑ Back to TOC](#table-of-contents)
+
+### See the current password
+
+```bash
+podman secret inspect --showsecret --format '{{.SecretData}}' wireshark-app-password
+```
+
+[↑ Back to TOC](#table-of-contents)
+
+### Login behaviour
+
 - A login lasts until the browser is closed. Restarting the app also ends all logins.
 - After 10 wrong passwords from one address, or 50 from all addresses together, logins are refused for 15 minutes.
 - The login cookie is named `wireshark_session`, so it doesn't clash with other apps on the same host (browsers share cookies across ports).
@@ -106,15 +153,66 @@ The first `install.sh` prints the web login password once. Then open `http://<th
 
 VirusTotal, AbuseIPDB and abuse.ch are optional. Without keys those checks are skipped, and the report says so.
 
+### Get the keys
+
+All three have free accounts.
+
+| Variable | Turns on | Where to get the key |
+|---|---|---|
+| `ABUSECH_AUTH_KEY` | abuse.ch URLhaus and ThreatFox blocklists | [auth.abuse.ch](https://auth.abuse.ch/): sign in, then create an Auth-Key. |
+| `VT_API_KEY` | VirusTotal checks of addresses and domains | [virustotal.com](https://www.virustotal.com/): your profile menu, then **API key**. |
+| `ABUSEIPDB_API_KEY` | AbuseIPDB reputation of addresses | [abuseipdb.com](https://www.abuseipdb.com/): **Account**, then **API**, then create a key. |
+
+[↑ Back to TOC](#table-of-contents)
+
+### Add or change keys
+
+Keys can be added at any time, before or after the first install. Put each key in front of the install command, on the same line, then restart. Run this from the repo folder:
+
 ```bash
-VT_API_KEY=your-vt-key ABUSEIPDB_API_KEY=your-abuseipdb-key ABUSECH_AUTH_KEY=your-abusech-key scripts/install.sh
+ABUSECH_AUTH_KEY='your-abusech-key' scripts/install.sh
 scripts/restart.sh
 ```
 
-- The abuse.ch Auth-Key (free, from [auth.abuse.ch](https://auth.abuse.ch/)) enables the URLhaus (recent malware URLs) and ThreatFox (malware IPs, domains and URLs) blocklists.
-- Malware URLs are matched exactly against plain-HTTP requests in the capture, so a malware file hosted on a shared site (GitHub, Discord, Google Drive, …) doesn't flag the whole site. HTTPS hides the URL, so those requests can't be matched by URL.
-- If the key is removed or rejected, the lists' old entries are dropped, so they stop matching.
+Give one, two or all three on the same line:
+
+```bash
+VT_API_KEY='your-vt-key' ABUSEIPDB_API_KEY='your-abuseipdb-key' ABUSECH_AUTH_KEY='your-abusech-key' scripts/install.sh
+scripts/restart.sh
+```
+
+- Only the keys you name change. The other keys, the login password, the database and the captures are kept.
+- `scripts/restart.sh` is needed because the app reads the keys when it starts.
 - The keys are stored as Podman secrets (`wireshark-vt-key`, `wireshark-abuseipdb-key`, `wireshark-abusech-key`), never in files.
+
+[↑ Back to TOC](#table-of-contents)
+
+### Check that a key works
+
+- The status line on the page changes from ✖ to ✔ for VirusTotal and AbuseIPDB.
+- For abuse.ch, "Blocklists 3/5 loaded" becomes "5/5" once URLhaus and ThreatFox have downloaded, which happens right after the restart.
+- If abuse.ch rejects the key, the status line and each report say so, and those two lists are not used.
+- Keys only apply to captures analysed after the restart. Existing reports don't change; upload a capture again to recheck it.
+
+[↑ Back to TOC](#table-of-contents)
+
+### Remove a key
+
+Set it to `none`, then restart:
+
+```bash
+VT_API_KEY=none scripts/install.sh
+scripts/restart.sh
+```
+
+When the abuse.ch key is removed or rejected, the URLhaus and ThreatFox entries already downloaded are deleted, so they stop matching.
+
+[↑ Back to TOC](#table-of-contents)
+
+### How the abuse.ch lists are matched
+
+- Malware URLs are matched exactly against plain-HTTP requests in the capture, so a malware file hosted on a shared site (GitHub, Discord, Google Drive, …) doesn't flag the whole site. HTTPS hides the URL, so those requests can't be matched by URL.
+- Domains and IP addresses from ThreatFox are matched as hosts. ThreatFox entries last seen more than `THREATFOX_MAX_AGE_DAYS` days ago (default 90) are ignored.
 
 [↑ Back to TOC](#table-of-contents)
 

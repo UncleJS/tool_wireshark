@@ -169,15 +169,56 @@ function parse(parser: Parser, text: string): Entry[] {
   return out;
 }
 
+const MAX_RESUMES = 5;
+
+/**
+ * Download a whole file. Some servers (abuse.ch) cut slow downloads off after
+ * about 95 s; when that happens, ask for the rest with a Range request.
+ * If-Range with the ETag makes the server send the whole file again (200)
+ * instead of the rest, should the file have changed in between.
+ */
+async function download(url: string, keyError: (msg: string) => Error, needsKey: boolean): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let got = 0;
+  let etag: string | null = null;
+  for (let attempt = 0; ; attempt++) {
+    const headers: Record<string, string> = { "User-Agent": "tool-wireshark" };
+    if (got > 0) {
+      headers.Range = `bytes=${got}-`;
+      if (etag) headers["If-Range"] = etag;
+    }
+    const res = await fetch(url, { headers, signal: AbortSignal.timeout(180000) });
+    if (needsKey && (res.status === 401 || res.status === 403)) throw keyError(`HTTP ${res.status}: the abuse.ch Auth-Key was not accepted`);
+    if (got > 0 && res.status === 200) {
+      chunks.length = 0; // server sent the whole file again
+      got = 0;
+    } else if (got > 0 && !(res.status === 206 && res.headers.get("content-range")?.startsWith(`bytes ${got}-`))) {
+      throw new Error(`HTTP ${res.status} when resuming the download`);
+    } else if (got === 0 && !res.ok) {
+      throw new Error(`HTTP ${res.status}`);
+    }
+    if (got === 0) etag = res.headers.get("etag");
+    const resumable = res.headers.get("accept-ranges") === "bytes" || res.status === 206;
+    try {
+      if (!res.body) throw new Error("empty response");
+      for await (const c of res.body as unknown as AsyncIterable<Uint8Array>) {
+        chunks.push(Buffer.from(c));
+        got += c.length;
+      }
+      return Buffer.concat(chunks);
+    } catch (err) {
+      if (!resumable || got === 0 || attempt >= MAX_RESUMES) throw err;
+      console.log(`download cut off after ${got} bytes, resuming (${attempt + 1}/${MAX_RESUMES})`);
+    }
+  }
+}
+
 async function refreshSource(s: Source): Promise<void> {
   try {
     const keyError = (msg: string) => Object.assign(new Error(msg), { keyProblem: true });
     if (s.needsKey && !ABUSECH_KEY) throw keyError("needs an abuse.ch Auth-Key (ABUSECH_AUTH_KEY)");
     const url = s.url.replace("{key}", encodeURIComponent(ABUSECH_KEY ?? ""));
-    const res = await fetch(url, { headers: { "User-Agent": "tool-wireshark" }, signal: AbortSignal.timeout(180000) });
-    if (s.needsKey && (res.status === 401 || res.status === 403)) throw keyError(`HTTP ${res.status}: the abuse.ch Auth-Key was not accepted`);
-    if (!res.ok) throw new Error(`HTTP ${res.status}`);
-    const body = Buffer.from(await res.arrayBuffer());
+    const body = await download(url, keyError, !!s.needsKey);
     const entries = parse(s.parser, (s.zip ? unzipFirst(body) : body).toString("utf8"));
     if (entries.length === 0) throw new Error("no entries parsed");
     const conn = await pool.getConnection();

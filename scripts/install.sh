@@ -10,6 +10,9 @@ Check rootless podman and the systemd user session, create the Podman secrets
 the web login password from APP_PASSWORD, or a random one that is printed once),
 build the images, copy the Quadlet units to $UNIT_DIR and reload systemd.
 Set keys or a new password later with the same variables, then scripts/restart.sh.
+Only the variables you give change; everything else is kept.
+Remove a key by setting it to none, e.g. VT_API_KEY=none scripts/install.sh.
+Where to get each key: see "API keys" in README.md.
 Refuses to run when the database volume was kept by uninstall.sh but its password
 secret is gone (the old database could not be opened); see the message it prints.
 USAGE
