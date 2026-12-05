@@ -31,6 +31,8 @@ const safeUrl = (href) => /^(https?:|#)/i.test(href || "");
 marked.use({
   renderer: {
     html: ({ text }) => {
+      // The report's own <style> block is for offline .md viewers; the web view has its own CSS.
+      if (/^<style>[\s\S]*<\/style>$/i.test(text.trim())) return "";
       // Only allow the line breaks the report itself uses inside table cells.
       return /^<br\s*\/?>$/i.test(text.trim()) ? "<br>" : escapeHtml(text);
     },
@@ -112,9 +114,11 @@ async function loadList() {
     tr.innerHTML = `<td>${r.id}</td><td>${escapeHtml(r.original_name)}<br><small>${size(r.size_bytes)}</small></td>
       <td>${localTime(r.uploaded_UTC)}</td><td>${r.packet_count ?? "—"}</td><td>${pills}</td>
       <td class="st-${r.status}">${escapeHtml(st)}${r.status === "processing" && r.progress ? progressHtml(r.progress) : ""}</td>
-      <td class="actions">${r.status === "done" ? `<a class="btn btn-primary" href="#report/${r.id}">View</a> <a class="btn" href="/api/captures/${r.id}/report.md">.md</a> ` : ""}${r.status !== "processing" ? (armed.has(r.id) ? `<button class="btn del btn-danger" type="button">Confirm</button>` : `<button class="btn del" type="button">Delete</button>`) : ""}</td>`;
+      <td class="actions">${r.status === "done" ? `<a class="btn btn-primary" href="#report/${r.id}">View</a> <a class="btn" href="/api/captures/${r.id}/report.md">.md</a> ` : ""}${r.status === "done" || r.status === "failed" ? `<button class="btn rerun" type="button">Re-run</button> ` : ""}${r.status !== "processing" ? (armed.has(r.id) ? `<button class="btn del btn-danger" type="button">Confirm</button>` : `<button class="btn del" type="button">Delete</button>`) : ""}</td>`;
     const del = tr.querySelector(".del");
     if (del) del.onclick = () => deleteRow(del, r.id);
+    const rr = tr.querySelector(".rerun");
+    if (rr) rr.onclick = () => rerun(r.id, rr);
     tb.appendChild(tr);
   }
   clearTimeout(pollTimer);
@@ -142,6 +146,20 @@ function progressHtml(p) {
   return `${parts.length ? `<div class="prog-detail">${parts.join(" · ")}</div>` : ""}
     <div class="prog-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}"><span style="width:${pct}%"></span></div>
     <div class="prog-detail">${pct}% · elapsed ${duration(p.elapsed_ms)}</div>`;
+}
+
+/** Analyse a stored capture again with the current code and lists; the list then shows its progress. */
+async function rerun(id, btn) {
+  if (btn) btn.disabled = true;
+  const res = await api(`/api/captures/${id}/rerun`, { method: "POST" });
+  if (!res.ok) {
+    let msg = `Re-run failed (HTTP ${res.status})`;
+    try { msg = (await res.json()).error || msg; } catch {}
+    $("#upload-error").textContent = msg;
+    $("#upload-error").hidden = false;
+  }
+  if (location.hash === "") loadList();
+  else location.hash = "";
 }
 
 /** First click arms the button ("Confirm"), the second within 5 s deletes. Armed ids survive list refreshes. */
@@ -224,9 +242,9 @@ let currentReport = null;
 /** Open tab of the shown report (section id); kept when the theme re-renders the report. */
 let currentTab = null;
 /** Sections without a meaningful item count. */
-const NO_COUNT = new Set(["host-map", "how-this-report-was-made"]);
+const NO_COUNT = new Set(["summary", "host-map", "how-this-report-was-made"]);
 
-/** Split the rendered report into the header + Summary (always shown) and one tab per other section. */
+/** Split the rendered report into the header and one tab per section, Summary first. */
 function buildTabs(el) {
   const sections = [];
   let cur = null;
@@ -243,7 +261,7 @@ function buildTabs(el) {
     sec.nodes = sec.nodes.filter((n) => (isBack(n) ? (n.remove(), false) : true));
     if (sec.id === "table-of-contents") sec.nodes.forEach((n) => n.remove());
   }
-  const tabbed = sections.filter((x) => x.id !== "table-of-contents" && x.id !== "summary");
+  const tabbed = sections.filter((x) => x.id !== "table-of-contents");
   if (!tabbed.length) return null;
   const bar = document.createElement("div");
   bar.className = "tabs";
@@ -304,13 +322,14 @@ async function showReport(id, fetchIt = true) {
     const res = await api(`/api/captures/${id}/report`);
     if (!res.ok) { location.hash = ""; return; }
     currentReport = { id, ...(await res.json()) };
-    currentTab = null; // a newly opened report starts on the first tab
+    currentTab = null; // a newly opened report starts on the first tab (Summary)
   }
   $("#login-view").hidden = true;
   $("#logout").hidden = false;
   $("#list-view").hidden = true;
   $("#report-view").hidden = false;
   $("#download").href = `/api/captures/${currentReport.id}/report.md`;
+  $("#rerun").disabled = false;
   const el = $("#report");
   el.innerHTML = marked.parse(currentReport.markdown);
   const tabs = buildTabs(el);
@@ -323,7 +342,7 @@ async function showReport(id, fetchIt = true) {
     if (sec) await tabs.show(sec);
     target.scrollIntoView({ behavior: "smooth" });
   }));
-  // Summary (outside the tabs) may hold diagrams too.
+  // Diagrams outside any tab (none today) render straight away.
   const loose = [...el.querySelectorAll(".mermaid")].filter((n) => !n.closest(".tab-panel"));
   if (loose.length) try { await mermaid.run({ nodes: loose }); } catch (err) { console.error(err); }
   if (tabs) await tabs.show(currentTab);
@@ -340,6 +359,7 @@ function route() {
   }
 }
 $("#back").onclick = () => { location.hash = ""; };
+$("#rerun").onclick = () => currentReport && rerun(currentReport.id, $("#rerun"));
 $("#home").onclick = (e) => { e.preventDefault(); location.hash = ""; };
 window.addEventListener("hashchange", route);
 route();

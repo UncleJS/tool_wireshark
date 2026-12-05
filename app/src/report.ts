@@ -138,11 +138,18 @@ export function renderReport(a: Analysis, originalName: string, generatedAt: Dat
   const L: string[] = [];
 
   L.push(`# Capture report: ${esc(originalName)}`, "");
+  // Viewers that honour embedded CSS (VS Code, Typora, Obsidian, browsers) stretch the page and tables to the window
+  // width; viewers that strip it (GitHub and others) keep their own layout and do not show this block.
   L.push(
-    `![High](https://img.shields.io/badge/high-${count("high")}-${count("high") ? "red" : "lightgrey"}) ` +
-      `![Medium](https://img.shields.io/badge/medium-${count("medium")}-${count("medium") ? "orange" : "lightgrey"}) ` +
-      `![Low](https://img.shields.io/badge/low-${count("low")}-${count("low") ? "yellow" : "lightgrey"}) ` +
-      `![Packets](https://img.shields.io/badge/packets-${ex.packetCount}-blue)`,
+    "<style>",
+    "body, .markdown-body, .markdown-preview, .markdown-preview-sizer, .markdown-preview-view, #write, article, main { max-width: none !important; }",
+    ".markdown-preview-view { --file-line-width: 100%; }",
+    "table { display: table !important; width: 100% !important; max-width: 100% !important; }",
+    "</style>",
+    "",
+  );
+  L.push(
+    `${icon.high}: ${count("high")} · ${icon.medium}: ${count("medium")} · ${icon.low}: ${count("low")} · Packets: ${ex.packetCount}`,
     "",
   );
   L.push("## Table of Contents", "");

@@ -297,7 +297,7 @@ export async function analyse(file: string, workDir: string, progress: Progress)
       detail: `Suricata rule ${a.signature_id} (${a.category || "uncategorised"}) fired ${list.length}×: ${pairs.slice(0, 4).join("; ")}${pairs.length > 4 ? "; …" : ""}.`,
       evidence: list.slice(0, 3).map((x) => (Number.isNaN(Date.parse(x.timestamp)) ? x.timestamp : formatInZone(new Date(x.timestamp)))).join(", "),
       time: Date.parse(a.timestamp) / 1000 || undefined,
-      hosts: [a.src_ip, a.dest_ip],
+      hosts: [a.src_ip, a.dest_ip].filter(Boolean),
       flows: [...ex.flows.values()].filter((f) =>
         list.some((x) => ((f.client === x.src_ip && f.server === x.dest_ip) || (f.client === x.dest_ip && f.server === x.src_ip)) && (!x.dest_port || !x.src_port || f.port === x.dest_port || f.port === x.src_port)),
       ),
@@ -310,7 +310,8 @@ export async function analyse(file: string, workDir: string, progress: Progress)
         })(),
         `Rule text: search "sid:${a.signature_id}" in the Emerging Threats Open rules`,
       ],
-      filter: `${pairFilter(a.src_ip, a.dest_ip)}${a.dest_port && (a.proto === "TCP" || a.proto === "UDP") && list.every((x) => x.dest_port === a.dest_port) ? ` and ${a.proto.toLowerCase()}.port==${a.dest_port}` : ""}`,
+      // Some alerts (decoder and stream events) carry no addresses: then there is no host filter to give.
+      filter: !a.src_ip || !a.dest_ip ? undefined : `${pairFilter(a.src_ip, a.dest_ip)}${a.dest_port && (a.proto === "TCP" || a.proto === "UDP") && list.every((x) => x.dest_port === a.dest_port) ? ` and ${a.proto.toLowerCase()}.port==${a.dest_port}` : ""}`,
       benign: a.category?.match(/policy|informational|not suspicious|misc activity/i)
         ? "Policy and information rules flag ordinary software (update checks, remote-access tools, app stores) that some networks want to know about, not attacks."
         : "IDS rules can match ordinary traffic by chance, especially generic ones. Several different rules on the same host, or a trojan/malware category, is much stronger.",

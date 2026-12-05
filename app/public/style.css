@@ -45,11 +45,11 @@ th { background: var(--panel-2); }
 .markdown table { font-size: .88rem; margin: .5rem 0 1rem; }
 .markdown code { background: var(--code); padding: 0 .25rem; border-radius: 4px; }
 .markdown h2 { border-bottom: 1px solid var(--border); padding-bottom: .3rem; margin-top: 2rem; }
-.markdown .tabs { display: flex; flex-wrap: wrap; gap: .25rem; margin: 1.5rem 0 0; border-bottom: 1px solid var(--border); }
-.markdown .tab { font: inherit; font-size: .92rem; padding: .45rem .9rem; border: 1px solid transparent; border-bottom: none; border-radius: 6px 6px 0 0; background: none; color: var(--muted); cursor: pointer; margin-bottom: -1px; }
-.markdown .tab:hover { color: var(--text); background: var(--panel-2); }
-.markdown .tab[aria-selected="true"] { color: var(--text); background: var(--panel); border-color: var(--border); border-bottom: 1px solid var(--panel); font-weight: 600; }
-.markdown .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.markdown .tabs { display: flex; flex-wrap: wrap; gap: .5rem; margin: 1.25rem 0 .25rem; padding: .6rem; background: var(--panel-2); border: 1px solid var(--border); border-radius: 8px; }
+.markdown .tabs .tab { font: inherit; font-size: .95rem; font-weight: 600; padding: .45rem 1rem; border: 1px solid var(--border); border-radius: 6px; background: var(--panel); color: var(--text); cursor: pointer; }
+.markdown .tabs .tab:hover { border-color: var(--accent); color: var(--accent); }
+.markdown .tabs .tab[aria-selected="true"], .markdown .tabs .tab[aria-selected="true"]:hover { background: var(--accent); border-color: var(--accent); color: var(--accent-text); }
+.markdown .tabs .tab:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 .markdown .tab-panel > h2:first-child { margin-top: 1rem; }
 .markdown .mermaid { background: var(--panel-2); border-radius: 8px; padding: 1rem; overflow-x: auto; }
 button.btn.del { min-width: 5.5rem; }

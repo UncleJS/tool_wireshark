@@ -374,6 +374,29 @@ app.get(
   }),
 );
 
+app.post(
+  "/api/captures/:id/rerun",
+  wrap(async (req, res) => {
+    const id = Number(req.params.id);
+    if (!Number.isInteger(id)) return res.status(400).json({ error: "Bad id." });
+    if (current === id || queue.includes(id)) return res.status(409).json({ error: "This capture is already queued or being analysed." });
+    const [rows] = await pool.query("SELECT stored_name FROM captures WHERE id=?", [id]);
+    const cap = (rows as any[])[0];
+    if (!cap) return res.status(404).json({ error: "No such capture." });
+    try {
+      await fsp.access(path.join(DIRS.captures, path.basename(cap.stored_name)));
+    } catch {
+      return res.status(410).json({ error: "The capture file is gone; upload it again." });
+    }
+    // The old report stays readable in the DB until the new one replaces it.
+    await pool.query("UPDATE captures SET status='queued', stage=NULL, error=NULL WHERE id=?", [id]);
+    queue.push(id);
+    void pump();
+    log(`capture ${id}: re-run requested`);
+    res.status(202).json({ id });
+  }),
+);
+
 app.delete(
   "/api/captures/:id",
   wrap(async (req, res) => {
