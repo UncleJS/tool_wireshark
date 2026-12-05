@@ -35,6 +35,7 @@ Upload a Wireshark capture (`.pcap` / `.pcapng`) in your browser and get a plain
 - [Testing](#testing)
   - [Unit and property tests](#unit-and-property-tests)
   - [End-to-end tests](#end-to-end-tests)
+  - [Mutation testing](#mutation-testing)
 - [Settings](#settings)
 - [Restarts and start-up cleanup](#restarts-and-start-up-cleanup)
   - [Interrupted analyses](#interrupted-analyses)
@@ -331,7 +332,7 @@ All scripts are in [`scripts/`](scripts/), work from any directory, and support 
 | `start.sh` | Starts the pod, waits for `/api/health`, and prints the URLs. |
 | `stop.sh` | Stops the app, Suricata, the database and the pod. |
 | `restart.sh` | `stop.sh`, then `start.sh`. |
-| `test.sh [--unit-only\|--e2e-only] [--keep]` | Runs the unit and property tests, then the end-to-end tests in a throwaway pod (see [Testing](#testing)). |
+| `test.sh [--unit-only\|--e2e-only\|--mutation] [--keep]` | Runs the unit and property tests, then the end-to-end tests in a throwaway pod; `--mutation` runs only mutation testing (see [Testing](#testing)). |
 | `uninstall.sh [--purge] [--remove-quadlets]` | Removes the pod, containers, images and secrets. `--purge` also deletes the volumes (all captures, reports and the database). `--remove-quadlets` also removes the units. With both flags nothing from this repo is left behind; the script checks this and exits non-zero if something remains. |
 
 `uninstall.sh` without `--purge` keeps the database volume but removes the secrets, including the database password, so the old database can't be opened by a new install. `install.sh` detects this and stops. Either start fresh with `scripts/uninstall.sh --purge`, or recreate `wireshark-db-password` and `wireshark-db-root-password` with the old values before running `install.sh` again.
@@ -351,7 +352,8 @@ Images are built by `build.sh` (the units use `Image=` with `Pull=never`), not b
 | (none) | Unit and property tests, then the end-to-end tests. |
 | `--unit-only` | Only the unit and property tests. |
 | `--e2e-only` | Only the end-to-end tests. |
-| `--keep` | Keeps the end-to-end pod, volumes, secrets, images and units for debugging. Remove them later with `scripts/uninstall.sh`. |
+| `--mutation` | Only mutation testing (Stryker, about 13 minutes); cannot be combined with `--unit-only` or `--e2e-only`. |
+| `--keep` | Keeps the end-to-end pod, volumes, secrets, images and units (or the mutation image and container) for debugging. Remove them later with `scripts/uninstall.sh`. |
 
 [↑ Back to TOC](#table-of-contents)
 
@@ -364,6 +366,12 @@ Built with `podman build --target test` from [`app/Containerfile`](app/Container
 ### End-to-end tests
 
 The scenarios run in an isolated throwaway pod `wireshark-test` with its own database, data volume and random secrets, published on `127.0.0.1:10352` only. Its app image `localhost/wireshark-app-e2e` is built from the working tree on every run; the real `localhost/wireshark-app` image is never replaced. For each scenario the script runs a setup step, restarts the test app, then runs a verify step. The test stack is removed when the script exits, also on failure or Ctrl-C, unless `--keep` is given. `--unit-only` never touches it.
+
+[↑ Back to TOC](#table-of-contents)
+
+### Mutation testing
+
+`scripts/test.sh --mutation` runs only [Stryker](https://stryker-mutator.io) mutation testing, in a container (the `mutation` stage of [`app/Containerfile`](app/Containerfile), configured by [`app/stryker.config.json`](app/stryker.config.json)). It changes the compiled cleanup module (`dist/cleanup.js`, which the tests import) in many small ways and checks that the unit tests fail for each change. A run takes about 13 minutes. The HTML report is copied to `reports/mutation/mutation.html` (git-ignored) and the "All files" score is printed at the end. There is no pass/fail threshold: the script exits non-zero only if Stryker itself fails. The container and image are removed afterwards unless `--keep` is given.
 
 [↑ Back to TOC](#table-of-contents)
 

@@ -1,0 +1,15 @@
+{
+  "testRunner": "command",
+  "commandRunner": {
+    "command": "node --test test/*.test.mjs"
+  },
+  "mutate": ["dist/cleanup.js"],
+  "coverageAnalysis": "off",
+  "concurrency": 4,
+  "timeoutMS": 60000,
+  "reporters": ["clear-text", "html", "progress-append-only"],
+  "clearTextReporter": {
+    "allowColor": false,
+    "logTests": false
+  }
+}

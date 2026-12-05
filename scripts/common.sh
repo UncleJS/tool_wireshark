@@ -47,7 +47,9 @@ TEST_HEALTH_URL="http://127.0.0.1:$TEST_PORT/api/health"
 TEST_RUNNER_IMAGE=localhost/wireshark-test-runner:latest
 TEST_UNIT_IMAGE=localhost/wireshark-app-test:latest
 TEST_APP_IMAGE=localhost/wireshark-app-e2e:latest
-TEST_IMAGES=("$TEST_RUNNER_IMAGE" "$TEST_APP_IMAGE" "$TEST_UNIT_IMAGE")  # runner first: it is built FROM the e2e image
+TEST_MUTATION_IMAGE=localhost/wireshark-app-mutation:latest
+TEST_MUTATION_CONTAINER=wireshark-test-mutation
+TEST_IMAGES=("$TEST_RUNNER_IMAGE" "$TEST_APP_IMAGE" "$TEST_UNIT_IMAGE" "$TEST_MUTATION_IMAGE")  # runner first: it is built FROM the e2e image
 TEST_SECRETS=(wireshark-test-db-password wireshark-test-db-root-password wireshark-test-vt-key wireshark-test-abuseipdb-key wireshark-test-abusech-key wireshark-test-app-password)
 TEST_VOLUMES=(wireshark-test-data wireshark-test-db)
 TEST_UNITS=(wireshark-test.pod wireshark-test-db.container wireshark-test-app.container "wireshark-test-runner@.container" wireshark-test-data.volume wireshark-test-db.volume)
@@ -55,8 +57,8 @@ TEST_UNITS=(wireshark-test.pod wireshark-test-db.container wireshark-test-app.co
 TEST_SCENARIOS=(b a c d e f)
 
 # Exact names of everything this repo creates (pod + infra, containers, volumes, images, secrets),
-# including the test stack (wireshark-test*, wireshark-app-test, runner containers wireshark-test-runner-<phase>).
-NAME_RE='^(localhost/)?(wireshark|wireshark-app|wireshark-suricata|wireshark-db|wireshark-data|wireshark-db-password|wireshark-db-root-password|wireshark-vt-key|wireshark-abuseipdb-key|wireshark-abusech-key|wireshark-app-password|wireshark-app-test|wireshark-app-e2e|wireshark-test(-[a-z0-9-]+)?)(-infra)?(:latest)?$'
+# including the test stack (wireshark-test*, wireshark-app-test, wireshark-app-mutation, runner containers wireshark-test-runner-<phase>).
+NAME_RE='^(localhost/)?(wireshark|wireshark-app|wireshark-suricata|wireshark-db|wireshark-data|wireshark-db-password|wireshark-db-root-password|wireshark-vt-key|wireshark-abuseipdb-key|wireshark-abusech-key|wireshark-app-password|wireshark-app-test|wireshark-app-e2e|wireshark-app-mutation|wireshark-test(-[a-z0-9-]+)?)(-infra)?(:latest)?$'
 UNIT_RE='^(wireshark\.pod|wireshark-(app|db|suricata)\.container|wireshark-(data|db)\.volume|wireshark-test\.pod|wireshark-test-(app|db)\.container|wireshark-test-runner@\.container|wireshark-test-(data|db)\.volume)$'
 
 # Exact names of everything this repo creates (pod + infra, containers, volumes, images, secrets).
