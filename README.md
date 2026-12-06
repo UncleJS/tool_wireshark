@@ -333,9 +333,9 @@ All scripts are in [`scripts/`](scripts/), work from any directory, and support 
 | `stop.sh` | Stops the app, Suricata, the database and the pod. |
 | `restart.sh` | `stop.sh`, then `start.sh`. |
 | `test.sh [--unit-only\|--e2e-only\|--mutation] [--keep]` | Runs the unit and property tests, then the end-to-end tests in a throwaway pod; `--mutation` runs only mutation testing (see [Testing](#testing)). |
-| `uninstall.sh [--purge] [--remove-quadlets]` | Removes the pod, containers, images and secrets. `--purge` also deletes the volumes (all captures, reports and the database). `--remove-quadlets` also removes the units. With both flags nothing from this repo is left behind; the script checks this and exits non-zero if something remains. |
+| `uninstall.sh [--purge] [--remove-quadlets]` | Removes the pod, containers, images and secrets, except the database password secrets. `--purge` also deletes the volumes (all captures, reports and the database) and the database password secrets. `--remove-quadlets` also removes the units. With both flags nothing from this repo is left behind; the script checks this and exits non-zero if something remains. |
 
-`uninstall.sh` without `--purge` keeps the database volume but removes the secrets, including the database password, so the old database can't be opened by a new install. `install.sh` detects this and stops. Either start fresh with `scripts/uninstall.sh --purge`, or recreate `wireshark-db-password` and `wireshark-db-root-password` with the old values before running `install.sh` again.
+`uninstall.sh` without `--purge` keeps the database volume together with its password secrets (`wireshark-db-password`, `wireshark-db-root-password`), so a later `install.sh` opens the old database again. The other secrets (app password, API keys) are removed; `install.sh` creates a new app password, and the API keys must be set again. If the database secrets are removed by hand while the volume is kept, `install.sh` detects this and stops. Either start fresh with `scripts/uninstall.sh --purge`, or recreate both secrets with the old values before running `install.sh` again.
 
 `uninstall.sh` also removes anything left by the test stack (`wireshark-test*`): its containers, pod, images and secrets always, its volumes only with `--purge`, and its units only with `--remove-quadlets`.
 

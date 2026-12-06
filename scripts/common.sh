@@ -27,6 +27,8 @@ BASE_IMAGES=(docker.io/library/node:24-trixie-slim docker.io/library/debian:trix
 
 SECRETS=(wireshark-db-password wireshark-db-root-password wireshark-vt-key wireshark-abuseipdb-key wireshark-abusech-key wireshark-app-password)
 VOLUMES=(wireshark-data wireshark-db)
+# Kept by uninstall.sh unless --purge: without them the kept wireshark-db volume could not be opened.
+DB_SECRETS=(wireshark-db-password wireshark-db-root-password)
 
 # Registered range 10350-10359; the app is published on the first port.
 PORT=10350
