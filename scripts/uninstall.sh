@@ -7,9 +7,11 @@ usage() { cat <<USAGE
 Usage: scripts/uninstall.sh [--purge] [--remove-quadlets]
 Stop the services and remove the pod, containers, built and pulled images,
 dangling labelled images and the Podman secrets of tool_wireshark.
-  --purge            also remove the volumes (${VOLUMES[*]}) and their data
+  --purge            also remove the volumes (${VOLUMES[*]}) and their data,
+                     and the database password secrets (${DB_SECRETS[*]})
   --remove-quadlets  also remove the units from $UNIT_DIR
-Without the flags, the volumes and the Quadlet units are kept.
+Without the flags, the volumes, the database password secrets and the Quadlet units are kept,
+so a later scripts/install.sh can open the kept database again.
 Base images still used by another container are kept.
 The throwaway test stack (wireshark-test*, see scripts/test.sh) follows the same rules: its
 containers, pod, images (incl. wireshark-app-e2e) and secrets are always removed; its volumes
@@ -78,7 +80,12 @@ done
 
 log "Removing networks and secrets"
 ids=$(podman network ls -q --filter "label=$LABEL"); [ -z "$ids" ] || podman network rm -f $ids >/dev/null 2>&1 || true
-for s in "${SECRETS[@]}"; do podman secret rm "$s" >/dev/null 2>&1 || true; done
+is_db_secret() { local d; for d in "${DB_SECRETS[@]}"; do [ "$1" = "$d" ] && return 0; done; return 1; }
+for s in "${SECRETS[@]}"; do
+  [ "$PURGE" = 0 ] && is_db_secret "$s" && continue
+  podman secret rm "$s" >/dev/null 2>&1 || true
+done
+[ "$PURGE" = 1 ] || log "Kept database secrets ${DB_SECRETS[*]} (use --purge to remove them with the volumes)"
 
 if [ "$PURGE" = 1 ]; then
   for v in "${VOLUMES[@]}"; do podman volume rm -f "$v" >/dev/null 2>&1 || true; done
@@ -104,7 +111,9 @@ add containers "$(podman ps -a --format '{{.Names}}' | grep -E "$NAME_RE" || tru
 add pods "$(podman pod ls --format '{{.Name}}' | grep -E "$NAME_RE" || true)"
 add images "$(podman images -a --format '{{.Repository}}:{{.Tag}}' | grep -E "$NAME_RE" || true)$(podman images -aq --filter "label=$LABEL")"
 add networks "$(podman network ls --format '{{.Name}}' | grep -E "$NAME_RE" || true)"
-add secrets "$(podman secret ls --format '{{.Name}}' | grep -E "$NAME_RE" || true)"
+left_secrets=$(podman secret ls --format '{{.Name}}' | grep -E "$NAME_RE" || true)
+[ "$PURGE" = 1 ] || left_secrets=$(printf '%s\n' "$left_secrets" | grep -vxF -f <(printf '%s\n' "${DB_SECRETS[@]}") || true)
+add secrets "$left_secrets"
 [ "$PURGE" = 0 ] || add volumes "$(podman volume ls --format '{{.Name}}' | grep -E "$NAME_RE" || true)"
 [ "$RMQ" = 0 ] || add units "$(ls "$UNIT_DIR" 2>/dev/null | grep -E "$UNIT_RE" || true)"
 if [ -n "$left" ]; then
@@ -112,6 +121,6 @@ if [ -n "$left" ]; then
   exit 1
 fi
 kept=""
-[ "$PURGE" = 1 ] || kept+=" the volumes"
+[ "$PURGE" = 1 ] || kept+=" the volumes, the database secrets"
 [ "$RMQ" = 1 ] || kept+="${kept:+ and} the Quadlet units"
 log "Clean: nothing from tool_wireshark remains${kept:+ except$kept}"

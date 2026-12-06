@@ -23,6 +23,22 @@ FROM build AS prune
 LABEL app=wireshark
 RUN npm prune --omit=dev
 
+# Mutation testing (Stryker, ~13 min). Not part of the normal build or the test stage. Run with:
+#   scripts/test.sh --mutation
+# Keep this stage above the runtime stage: a build without --target builds the LAST stage.
+# It mutates the compiled dist/cleanup.js, because the tests import from dist/.
+FROM test AS mutation
+LABEL app=wireshark
+WORKDIR /src
+# Stryker needs ps(1), which the slim image lacks.
+RUN apt-get update \
+ && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends procps \
+ && rm -rf /var/lib/apt/lists/*
+RUN npm install --no-save --no-audit --no-fund @stryker-mutator/core@^10
+COPY stryker.config.json ./
+CMD ["npx", "stryker", "run"]
+
+# Runtime image. Must stay the last stage (scripts/build.sh builds without --target).
 FROM docker.io/library/node:24-trixie-slim
 LABEL app=wireshark
 RUN apt-get update \
@@ -40,17 +56,3 @@ USER 10001
 ENV NODE_ENV=production PORT=10350 DATA_DIR=/data
 EXPOSE 10350
 CMD ["node", "dist/server.js"]
-
-# Mutation testing (Stryker, ~13 min). Not part of the normal build or the test stage. Run with:
-#   scripts/test.sh --mutation
-# It mutates the compiled dist/cleanup.js, because the tests import from dist/.
-FROM test AS mutation
-LABEL app=wireshark
-WORKDIR /src
-# Stryker needs ps(1), which the slim image lacks.
-RUN apt-get update \
- && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends procps \
- && rm -rf /var/lib/apt/lists/*
-RUN npm install --no-save --no-audit --no-fund @stryker-mutator/core@^10
-COPY stryker.config.json ./
-CMD ["npx", "stryker", "run"]
